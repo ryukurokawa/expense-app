@@ -256,7 +256,8 @@ const S = {
   uid:null, me:null, isAdmin:false, canWrite:true,
   exp:{}, rev:{}, settings:{...DEFAULT_SETTINGS}, names:{},
   tab:"mine", mineFilter:"all", apprFilter:"submitted", month:"", sel:new Set(),
-  openDetail:null, q:{from:"",to:"",min:"",max:"",text:""}, csvFmt:"detail", visibleSubmitted:[]
+  openDetail:null, q:{from:"",to:"",min:"",max:"",text:""}, csvFmt:"detail", visibleSubmitted:[],
+  arch:{exp:{},rev:{}}, archLoaded:false, archError:false, busy:"", backupMeta:null, bkFiles:true, bkMsg:""
 };
 
 /* ---------- helpers ---------- */
@@ -284,20 +285,50 @@ function changedAfterApproval(it, rv, st){
   return "taxRate" in rv.snap && (rv.snap.taxRate!==(it.taxRate||"10") || (Number(rv.snap.amount8)||0)!==(Number(it.amount8)||0));
 }
 function needsReceipt(it){ return (Number(it.amount)||0) >= (Number(S.settings.receiptMin)||0) && Number(S.settings.receiptMin)>0; }
+/* 1件の申請を取り出す。進行中のデータ（S.exp）を優先し、なければ保管庫（S.arch）から */
+function getRec(uid,id){
+  const h=S.exp[uid]&&S.exp[uid].items&&S.exp[uid].items[id];
+  const hr=S.rev[uid]&&S.rev[uid].items&&S.rev[uid].items[id];
+  if(h && typeof h==="object") return {it:h, rv:(hr&&typeof hr==="object")?hr:undefined, arch:false};
+  const a=S.arch.exp[uid]&&S.arch.exp[uid][id];
+  if(a && typeof a==="object") return {it:a, rv:(S.arch.rev[uid]&&S.arch.rev[uid][id])||((hr&&typeof hr==="object")?hr:undefined), arch:true};
+  return null;
+}
 function rows(uidFilter, withDeleted){
   const out=[];
-  for(const uid in S.exp){
+  const uids=new Set([...Object.keys(S.exp), ...Object.keys(S.arch.exp)]);
+  for(const uid of uids){
     if(uidFilter && uid!==uidFilter) continue;
-    const items=(S.exp[uid]&&S.exp[uid].items)||{};
-    for(const id in items){
-      const it=items[id]; if(!it || typeof it!=="object") continue;
+    const ids=new Set([...Object.keys((S.exp[uid]&&S.exp[uid].items)||{}), ...Object.keys(S.arch.exp[uid]||{})]);
+    for(const id of ids){
+      const rec=getRec(uid,id); if(!rec) continue;
+      const {it,rv,arch}=rec;
       if(it.deleted && !withDeleted) continue;
-      const rv=S.rev[uid]&&S.rev[uid].items&&S.rev[uid].items[id];
       const st=it.deleted ? "deleted" : statusOf(it,rv);
-      out.push({uid,id,it,rv,st});
+      out.push({uid,id,it,rv,st,arch});
     }
   }
   return out;
+}
+/* 保存容量：1つのデータは最大256KB */
+const DOC_MAX=256*1024;
+const ARCHIVE_AFTER_DAYS=30;
+function docSize(o){ try{ return new Blob([JSON.stringify(o||{})]).size; }catch(e){ return JSON.stringify(o||{}).length*3; } }
+function usageRows(){
+  return Object.keys(S.exp).map(uid=>{
+    const items=(S.exp[uid]&&S.exp[uid].items)||{};
+    const active=Object.values(items).filter(v=>v&&typeof v==="object").length;
+    const archived=Object.keys(S.arch.exp[uid]||{}).length;
+    return {uid, e:docSize(S.exp[uid])/DOC_MAX, r:docSize(S.rev[uid])/DOC_MAX, active, archived};
+  });
+}
+function maxUsage(){ return usageRows().reduce((m,u)=>Math.max(m,u.e,u.r),0); }
+function ymKey(r){ return ymOf(r.it.date) || ymOf(todayStr(new Date(r.it.deletedAt||r.it.createdAt||Date.now()))); }
+function archiveCandidates(){
+  const cut=Date.now()-ARCHIVE_AFTER_DAYS*86400000;
+  return rows(null,true).filter(r=>!r.arch && (
+    (r.st==="paid" && r.rv && (r.rv.paidAt||r.rv.at||0)<cut) ||
+    (r.st==="deleted" && (r.it.deletedAt||0)<cut)));
 }
 /* 税率区分：税込金額を 10% / 8% / 対象外 に分ける（旧データは10%扱い） */
 function taxSplit(it){
@@ -411,19 +442,89 @@ async function mergeDoc(path, key, value){
 async function saveItem(uid, item){
   if(S.demo){ (S.exp[uid] ||= {items:{}}).items[item.id]=item; render(); return; }
   await mergeDoc("expenses/"+uid, item.id, item);
-  const size=JSON.stringify(S.exp[uid]||{}).length;
-  if(size>200000) toast("申請データが多くなっています。精算済の古い申請を削除すると容量を空けられます。");
+  if(docSize(S.exp[uid])>DOC_MAX*0.7) toast("申請データが多くなっています。承認者に「設定 → データの保存状況」から古いデータの整理を依頼してください。");
+}
+/* 1件だけ null にする（ほかの人の同時保存を上書きしないよう、文書全体は書き換えない） */
+async function clearKeys(path, ids){
+  if(!ids.length) return;
+  const ref=S.db.doc(path);
+  await enqueue(path, async()=>{
+    const snap=await ref.get(); if(!snap.exists) return;
+    await ref.update({items:Object.fromEntries(ids.map(id=>[id,null])), updatedAt:Date.now()});
+  });
 }
 async function deleteItem(uid, id){
   if(S.demo){ delete S.exp[uid].items[id]; render(); return; }
-  const path="expenses/"+uid, ref=S.db.doc(path);
-  await enqueue(path, async()=>{
-    const snap=await ref.get(); if(!snap.exists) return;
-    const data=JSON.parse(JSON.stringify(snap.data()));
-    if(data.items) delete data.items[id];
-    data.updatedAt=Date.now();
-    await ref.set(data);
+  await clearKeys("expenses/"+uid, [id]);
+}
+
+/* ---------- 保管庫（アーカイブ） ---------- */
+async function loadArchives(){
+  if(S.demo || !S.db) return;
+  const uids = S.isAdmin ? Object.keys(S.exp) : (S.uid ? [S.uid] : []);
+  const exp={}, rev={}; let err=false;
+  const take=(snap,into,uid)=>snap.docs.forEach(d=>{ const its=(d.exists&&d.data()&&d.data().items)||{}; for(const id in its){ if(its[id]&&typeof its[id]==="object") (into[uid] ||= {})[id]=its[id]; } });
+  for(const uid of uids){
+    try{
+      const [es,rs]=await Promise.all([S.db.collection("expenses/"+uid+"/archive").get(), S.db.collection("reviews/"+uid+"/archive").get()]);
+      take(es,exp,uid); take(rs,rev,uid);
+    }catch(e){ err=true; }
+  }
+  S.arch={exp,rev}; S.archLoaded=true; S.archError=err;
+  if(err) setBanner("保管済みの古い申請の一部を読み込めませんでした。ページを開き直してください。", true);
+  render();
+}
+async function writeArchive(path, add){
+  const ref=S.db.doc(path);
+  return enqueue(path, async()=>{
+    const snap=await ref.get();
+    const cur=snap.exists ? {...(((snap.data()||{}).items)||{})} : {};
+    const body={items:{...cur, ...add}, updatedAt:Date.now()};
+    if(docSize(body)>DOC_MAX*0.95) throw {code:"archive_full"};
+    await ref.set(body);
   });
+}
+async function archiveOld(){
+  const list=archiveCandidates();
+  if(!list.length){ toast(`整理できる申請はありません（精算から${ARCHIVE_AFTER_DAYS}日以上たった申請が対象です）`); return; }
+  if(!await confirmBox({title:`${list.length}件の申請を保管庫へ移しますか？`, body:`精算から${ARCHIVE_AFTER_DAYS}日以上たった申請と、削除済の申請を月ごとの保管庫へ移します。内容・履歴・領収書はそのまま残り、検索・集計・CSV・バックアップの対象です。保管後は変更できなくなります。`, ok:"保管庫へ移す"})) return;
+  S.busy="archive"; draw();
+  const byUid={}; list.forEach(r=>(byUid[r.uid] ||= []).push(r));
+  let moved=0, fail=null;
+  for(const uid in byUid){
+    const recs=byUid[uid];
+    if(S.demo){
+      recs.forEach(r=>{ (S.arch.exp[uid] ||= {})[r.id]=r.it; delete S.exp[uid].items[r.id]; if(r.rv){ (S.arch.rev[uid] ||= {})[r.id]=r.rv; if(S.rev[uid]&&S.rev[uid].items) delete S.rev[uid].items[r.id]; } });
+      moved+=recs.length; continue;
+    }
+    try{
+      const groups={}; recs.forEach(r=>(groups[ymKey(r)] ||= []).push(r));
+      for(const ym in groups){
+        const rs=groups[ym];
+        await writeArchive(`expenses/${uid}/archive/${ym}`, Object.fromEntries(rs.map(r=>[r.id,r.it])));
+        const rvs=rs.filter(r=>r.rv);
+        if(rvs.length) await writeArchive(`reviews/${uid}/archive/${ym}`, Object.fromEntries(rvs.map(r=>[r.id,r.rv])));
+      }
+      /* 保管庫に入ったことを読み直して確かめてから、進行中のデータから外す */
+      for(const ym in groups){
+        const rs=groups[ym];
+        const es=await S.db.doc(`expenses/${uid}/archive/${ym}`).get();
+        const ei=(es.exists&&es.data().items)||{};
+        if(!rs.every(r=>ei[r.id])) throw {code:"verify"};
+        const rvs=rs.filter(r=>r.rv);
+        if(rvs.length){ const rsn=await S.db.doc(`reviews/${uid}/archive/${ym}`).get(); const ri=(rsn.exists&&rsn.data().items)||{}; if(!rvs.every(r=>ri[r.id])) throw {code:"verify"}; }
+      }
+      await clearKeys("expenses/"+uid, recs.map(r=>r.id));
+      await clearKeys("reviews/"+uid, recs.filter(r=>r.rv && S.rev[uid] && S.rev[uid].items && S.rev[uid].items[r.id]).map(r=>r.id));
+      moved+=recs.length;
+    }catch(e){ fail=e; }
+  }
+  if(!S.demo) await loadArchives();
+  S.busy=""; draw();
+  if(fail){
+    const why = fail.code==="archive_full" ? "1か月分の保管庫がいっぱいです。" : fail.code==="verify" ? "保管庫への書き込みを確認できませんでした。" : errMsg(fail);
+    toast(`${moved}件を保管庫へ移しました。残りは移せませんでした：${why}（移せなかった申請はそのまま残っています）`, true);
+  } else toast(`${moved}件を保管庫へ移しました`);
 }
 async function saveReview(uid, id, rvIn){
   const prev=S.rev[uid]&&S.rev[uid].items&&S.rev[uid].items[id];
@@ -465,7 +566,9 @@ async function render(){
 }
 async function resolveNames(){
   if(S.demo || !S.user) return;
-  const ids=new Set(Object.keys(S.exp));
+  const ids=new Set([...Object.keys(S.exp), ...Object.keys(S.arch.exp)]);
+  if(S.backupMeta&&S.backupMeta.by) ids.add(S.backupMeta.by);
+  Object.values(S.arch.rev).forEach(m=>Object.values(m||{}).forEach(v=>{ if(v&&v.by) ids.add(v.by); if(v&&v.paidBy) ids.add(v.paidBy); }));
   Object.values(S.rev).forEach(r=>Object.values((r&&r.items)||{}).forEach(v=>{ if(v&&v.by) ids.add(v.by); if(v&&v.paidBy) ids.add(v.paidBy); if(v&&Array.isArray(v.log)) v.log.forEach(l=>{ if(l&&l.by) ids.add(l.by); }); }));  if(S.uid) ids.add(S.uid);
   if(!ids.size) return;
   try{ const ps=await S.user.profiles([...ids]); for(const id in ps){ if(ps[id].name) S.names[id]=ps[id].name; } }catch(e){}
@@ -579,7 +682,11 @@ function viewApprove(){
   </tbody></table></div>
   ${showCheck?`<div class="bulk"><span>${selRows.length}件選択中 <strong class="num">${yen(sum(selRows))}</strong></span>
     <button class="btn ok" data-act="bulkApprove" ${selRows.length?"":"disabled"}>選択した申請を承認</button></div>`:""}`;
-  return `<section class="tiles">
+  const mu=maxUsage(), bm=S.backupMeta, bkDays=bm&&bm.at?Math.floor((Date.now()-bm.at)/86400000):null;
+  const notes=[];
+  if(mu>0.7) notes.push(`保存容量が${Math.round(mu*100)}%に達している申請者がいます。「設定 → データの保存状況」から古いデータを保管庫へ移してください。`);
+  if(S.mode==="live" && (bkDays==null || bkDays>=31) && rows().length) notes.push(bkDays==null?"まだバックアップを保存していません。「設定 → バックアップ」から保存してください。":`前回のバックアップから${bkDays}日たっています。「設定 → バックアップ」から保存してください。`);
+  return `${notes.map(n=>`<div class="banner bad"><a href="#setup" style="color:inherit">${esc(n)}</a></div>`).join("")}<section class="tiles">
     <div class="tile t-sub"><span class="k">承認待ち</span><span class="v num">${yen(sum(all.filter(r=>r.st==="submitted")))}</span><span class="s">${counts.submitted}件</span></div>
     <div class="tile t-ok"><span class="k">承認済・精算待ち</span><span class="v num">${yen(sum(all.filter(r=>r.st==="approved")))}</span><span class="s">${counts.approved}件</span></div>
     <div class="tile t-rej"><span class="k">差戻し中</span><span class="v num">${counts.rejected}件</span><span class="s">申請者の修正待ち</span></div>
@@ -639,6 +746,7 @@ function viewSetup(){
     <label class="check"><input type="checkbox" id="sSelf" ${s.allowSelfApprove?"checked":""}> 承認者が自分の申請を承認できるようにする（承認者が1人だけの場合など）</label>
     <div><button class="btn primary" type="submit">設定を保存</button></div>
   </form></section>
+  ${viewStorage()}
   <section class="panel"><div class="panel-head"><h2>社内での使い方</h2></div>
   <div class="help">
     <h3>権限の分け方</h3>
@@ -655,6 +763,33 @@ function viewSetup(){
   </div></section>`;
 }
 
+function viewStorage(){
+  const us=usageRows().sort((a,b)=>Math.max(b.e,b.r)-Math.max(a.e,a.r));
+  const cand=archiveCandidates().length;
+  const pct=v=>Math.min(100,Math.round(v*100));
+  const bar=v=>`<div style="display:flex;align-items:center;gap:8px"><div class="bar-track" style="flex:1;min-width:60px"><div class="bar-fill" style="width:${pct(v)}%;${v>0.7?"background:var(--bad)":v>0.5?"background:var(--warn)":""}"></div></div><span class="num" style="width:4.5em;text-align:right">${v>0&&v<0.01?"1%未満":pct(v)+"%"}</span></div>`;
+  const m=S.backupMeta;
+  const days = m&&m.at ? Math.floor((Date.now()-m.at)/86400000) : null;
+  const busy=!!S.busy;
+  return `<section class="panel"><div class="panel-head"><h2>データの保存状況</h2>
+    <button class="btn" data-act="archive" ${busy||!cand?"disabled":""}>${S.busy==="archive"?"移しています…":`古いデータを保管庫へ移す（${cand}件）`}</button></div>
+    <p class="taxline" style="padding:12px 14px 0;margin:0">進行中の申請は、1人ごとに1つのデータ（上限256KB）にまとめて保存しています。使用量が増えてきたら、精算から${ARCHIVE_AFTER_DAYS}日以上たった申請と削除済の申請を、月ごとの保管庫へ移してください。移した申請も検索・集計・CSV・バックアップの対象のままです。</p>
+    ${!S.demo&&!S.archLoaded?`<p class="taxline" style="padding:6px 14px 0;margin:0">保管庫を読み込んでいます…</p>`:""}
+    ${us.length?`<div class="tbl-wrap"><table><thead><tr><th>申請者</th><th>申請データの使用量</th><th>承認データの使用量</th><th class="r">進行中</th><th class="r">保管庫</th></tr></thead><tbody>
+      ${us.map(u=>`<tr style="cursor:default"><td>${esc(nameOf(u.uid))}</td><td>${bar(u.e)}</td><td>${bar(u.r)}</td><td class="r num">${u.active}件</td><td class="r num">${u.archived}件</td></tr>`).join("")}
+    </tbody></table></div>`:`<div class="empty">まだ申請はありません</div>`}
+  </section>
+  <section class="panel"><div class="panel-head"><h2>バックアップ</h2>
+    <button class="btn primary" data-act="backup" ${busy?"disabled":""}>${S.busy==="backup"?"作成しています…":"バックアップを保存（ZIP）"}</button></div>
+    <div class="form" style="gap:8px">
+      <p style="margin:0;font-size:14px">すべての申請（保管庫・削除済を含む）、承認と訂正削除の履歴、設定を1つのZIPファイルにまとめて保存します。帳簿・証憑は原則7年間（欠損金のある年度は10年間）の保存が必要です。<strong>月に1回</strong>を目安に保存し、共有ドライブなどアプリとは別の場所に保管してください。</p>
+      <label class="check"><input type="checkbox" id="bkFiles" ${S.bkFiles?"checked":""} ${busy?"disabled":""}> 領収書ファイル（画像・PDF）も含める<span class="taxline">（件数が多いと時間がかかり、ファイルも大きくなります）</span></label>
+      <p class="taxline" style="margin:0">${m&&m.at?`前回のバックアップ：${esc(fmtTs(m.at))}（${esc(nameOf(m.by))}・${m.count}件）${days>=31?` <strong style="color:var(--bad)">${days}日たっています</strong>`:""}`:"まだバックアップを保存していません"}</p>
+      <p class="taxline" id="bkStatus" aria-live="polite" style="margin:0">${esc(S.bkMsg||"")}</p>
+    </div>
+  </section>`;
+}
+
 /* ---------- view bindings ---------- */
 function bindView(){
   const v=$("#view");
@@ -664,9 +799,9 @@ function bindView(){
   v.querySelectorAll("tr[data-open]").forEach(tr=>tr.onclick=e=>{
     if(e.target.closest("input,button")) return;
     const [uid,id]=tr.dataset.open.split("|");
-    const it=S.exp[uid]&&S.exp[uid].items[id]; const rv=S.rev[uid]&&S.rev[uid].items&&S.rev[uid].items[id];
-    const st=statusOf(it,rv);
-    if(uid===S.uid && S.tab==="mine" && (st==="draft"||st==="rejected") && S.canWrite) openForm({uid,id});
+    const rec=getRec(uid,id); if(!rec) return;
+    const st=rec.it.deleted ? "deleted" : statusOf(rec.it,rec.rv);
+    if(!rec.arch && uid===S.uid && S.tab==="mine" && (st==="draft"||st==="rejected") && S.canWrite) openForm({uid,id});
     else openDetail(uid,id);
   });
   v.querySelectorAll("[data-sel]").forEach(c=>c.onchange=()=>{ c.checked?S.sel.add(c.dataset.sel):S.sel.delete(c.dataset.sel); draw(); });
@@ -679,6 +814,9 @@ function bindView(){
   });
   const qc=v.querySelector("[data-act=qClear]"); if(qc) qc.onclick=()=>{ S.q={from:"",to:"",min:"",max:"",text:""}; draw(); };
   const cf=$("#csvFmt"); if(cf) cf.onchange=()=>{ S.csvFmt=cf.value; };
+  const ar=v.querySelector("[data-act=archive]"); if(ar) ar.onclick=archiveOld;
+  const bk=v.querySelector("[data-act=backup]"); if(bk) bk.onclick=exportBackup;
+  const bf=$("#bkFiles"); if(bf) bf.onchange=()=>{ S.bkFiles=bf.checked; };
   const ba=v.querySelector("[data-act=bulkApprove]"); if(ba) ba.onclick=bulkApprove;
   const mp=$("#monthPick"); if(mp) mp.onchange=()=>{ if(mp.value){S.month=mp.value;draw();} };
   const csv=v.querySelector("[data-act=csv]"); if(csv) csv.onclick=exportCsv;
@@ -832,9 +970,9 @@ function openForm(ref){
 
 /* ---------- 詳細・承認 ---------- */
 function openDetail(uid,id,refresh){
-  const it=S.exp[uid]&&S.exp[uid].items&&S.exp[uid].items[id];
-  if(!it){ if(refresh) closeDrawer(); return; }
-  const rv=S.rev[uid]&&S.rev[uid].items&&S.rev[uid].items[id];
+  const rec=getRec(uid,id);
+  if(!rec){ if(refresh) closeDrawer(); return; }
+  const {it,rv,arch}=rec;
   const st=it.deleted ? "deleted" : statusOf(it,rv);
   const prevComment = refresh && $("#rvComment") ? $("#rvComment").value : "";
   const wasFocused = refresh && document.activeElement && document.activeElement.id==="rvComment";
@@ -866,7 +1004,7 @@ function openDetail(uid,id,refresh){
   if(canReview && st==="submitted"){
     actions=`<div class="review-box"><div class="field"><label for="rvComment">コメント（差戻しの場合は必須）</label><textarea id="rvComment" maxlength="300" placeholder="例：領収書の日付が読めないので撮り直してください"></textarea></div></div>`;
   }
-  const foot = canReview && st==="submitted" ? `<button class="btn danger" id="dReject">差戻す</button><button class="btn ok" id="dApprove">承認する</button>`
+  const foot = arch ? "" : canReview && st==="submitted" ? `<button class="btn danger" id="dReject">差戻す</button><button class="btn ok" id="dApprove">承認する</button>`
     : canReview && st==="approved" ? `<button class="btn" id="dUndo">承認を取り消す</button><button class="btn primary" id="dPaid">精算済にする</button>`
     : canReview && st==="paid" ? `<button class="btn" id="dUnpaid">精算済を取り消す</button>`
     : isMine && (st==="draft"||st==="rejected") && S.canWrite ? `<button class="btn primary" id="dEdit">編集する</button>`
@@ -875,6 +1013,7 @@ function openDetail(uid,id,refresh){
   <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="dTitle">
     <div class="drawer-head"><h2 id="dTitle">申請の詳細</h2><div style="display:flex;gap:8px;align-items:center">${pill(st)}<button class="x" data-close aria-label="閉じる">×</button></div></div>
     <div class="drawer-body">
+      ${arch?`<div class="banner" style="margin:14px 18px 0">保管庫に移した申請です（${esc(fmtMonth(ymOf(it.date)))}分）。記録として保存しているため変更できません。</div>`:""}
       ${st==="deleted"?`<div class="banner bad" style="margin:14px 18px 0">この申請は ${esc(fmtTs(it.deletedAt))} に申請者が削除しました。記録として内容を残しています。</div>`:""}
       ${changed?`<div class="banner bad" style="margin:14px 18px 0">承認後に申請者が内容を変更しています。承認時の金額は ${yen(rv.snap&&rv.snap.amount)} です。</div>`:""}
       ${S.isAdmin && isMine && !S.settings.allowSelfApprove && st==="submitted"?`<div class="banner" style="margin:14px 18px 0">自分の申請は承認できません。ほかの承認者に依頼してください。</div>`:""}
@@ -938,6 +1077,94 @@ function csvCell(v){
   if(/^[=+\-@\t\r]/.test(s)) s="'"+s;
   return /[",\n\r]/.test(s) ? '"'+s.replace(/"/g,'""')+'"' : s;
 }
+function detailLines(list){
+  const head=["利用日","申請者","勘定科目","支払先","内容・目的","区間","金額（税込）","10%対象（税込）","消費税10%","8%対象（税込）","消費税8%","対象外","インボイス登録番号","領収書","状態","承認者","承認日時","精算日時","申請ID"];
+  const out=[head.map(csvCell).join(",")];
+  list.forEach(r=>{ const t=taxSplit(r.it); const rv=r.rv||{}; out.push([r.it.date,nameOf(r.uid),r.it.category,r.it.payee,r.it.purpose,r.it.route,r.it.amount,t.g10,taxOf(t.g10,10),t.g8,taxOf(t.g8,8),t.gx,r.it.invoiceNo,r.it.receipt?"あり":"なし",STATUS[r.st].label,(r.st==="approved"||r.st==="paid"||r.st==="rejected")?nameOf(rv.by):"",(r.st==="approved"||r.st==="paid"||r.st==="rejected")?fmtTs(rv.at):"",r.st==="paid"?fmtTs(rv.paidAt):"",r.id].map(csvCell).join(",")); });
+  return out;
+}
+
+/* ---------- バックアップ（ZIP） ---------- */
+let jszipP=null;
+function loadJsZip(){
+  if(window.JSZip) return Promise.resolve(window.JSZip);
+  return jszipP ||= new Promise((res,rej)=>{
+    const s=document.createElement("script");
+    s.src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js";
+    s.onload=()=>window.JSZip?res(window.JSZip):rej(new Error("jszip"));
+    s.onerror=()=>{ jszipP=null; rej(new Error("jszip")); };
+    document.head.appendChild(s);
+  });
+}
+function safeName(s){ return String(s||"").replace(/[\\/:*?"<>|\u0000-\u001f]/g,"_").slice(0,60); }
+function setBk(msg){ S.bkMsg=msg; const el=$("#bkStatus"); if(el) el.textContent=msg; }
+async function exportBackup(){
+  if(!S.downloads && !S.demo){ toast("この画面ではファイルを保存できません。claude.ai でページを開いてください。",true); return; }
+  S.busy="backup"; draw(); setBk("準備しています…");
+  try{
+    if(!S.demo) await loadArchives();
+    const JSZip=await loadJsZip();
+    const all=rows(null,true).sort((a,b)=>(a.it.date||"").localeCompare(b.it.date||"") || a.id.localeCompare(b.id));
+    const zip=new JSZip();
+    const people={}; new Set(all.map(r=>r.uid)).forEach(u=>people[u]=nameOf(u));
+    const exportedAt=new Date();
+    zip.file("data.json", JSON.stringify({
+      format:"expense-app-backup", version:1, exportedAt:exportedAt.toISOString(),
+      company:S.settings.company||"", settings:S.settings, people,
+      records: all.map(r=>({id:r.id, uid:r.uid, applicant:people[r.uid], status:r.st, archived:!!r.arch, item:r.it, review:r.rv||null}))
+    }, null, 1));
+    zip.file("申請一覧.csv", "﻿"+detailLines(all).join("\r\n")+"\r\n");
+    const withRc=all.filter(r=>r.it.receipt);
+    const rcHead=["申請ID","申請者","利用日","支払先","金額（税込）","状態","元のファイル名","形式","ZIP内のファイル","ファイルID"];
+    const rcLines=[rcHead.map(csvCell).join(",")], failed=[];
+    let i=0;
+    for(const r of withRc){
+      i++;
+      const rc=r.it.receipt, url=receiptUrl(rc);
+      const ext=(rc.type==="application/pdf")?"pdf":((rc.type||"").split("/")[1]||"bin").replace("jpeg","jpg");
+      const inZip=`領収書/${r.it.date||"日付なし"}_${safeName(r.it.payee)||"支払先なし"}_${r.id}.${ext}`;
+      let stored="";
+      if(S.bkFiles && url){
+        setBk(`領収書を取り込んでいます… ${i} / ${withRc.length}`);
+        try{ const res=await fetch(url); if(!res.ok) throw new Error(res.status); zip.file(inZip, await res.blob(), {compression:"STORE"}); stored=inZip; }
+        catch(e){ failed.push(`${r.id}\t${r.it.date}\t${r.it.payee}\t${rc.name||""}`); }
+      }
+      rcLines.push([r.id,nameOf(r.uid),r.it.date,r.it.payee,r.it.amount,STATUS[r.st].label,rc.name||"",rc.type||"",stored||(S.bkFiles?"（取得できませんでした）":"（含めていません）"),rc.id||""].map(csvCell).join(","));
+    }
+    zip.file("領収書一覧.csv", "﻿"+rcLines.join("\r\n")+"\r\n");
+    if(failed.length) zip.file("領収書_取得できなかったもの.txt", "申請ID\t利用日\t支払先\t元のファイル名\n"+failed.join("\n")+"\n");
+    zip.file("はじめにお読みください.txt", [
+      `${S.settings.company||""} 経費精算 バックアップ`,
+      `作成日時：${fmtTs(exportedAt.getTime())}`,
+      `申請：${all.length}件（うち保管庫 ${all.filter(r=>r.arch).length}件、削除済 ${all.filter(r=>r.st==="deleted").length}件）`,
+      `領収書：${withRc.length}件${S.bkFiles?`（ファイル取り込み ${withRc.length-failed.length}件）`:"（ファイルは含めていません）"}`,
+      "",
+      "■ ファイルの内容",
+      "data.json … すべての申請・承認記録・訂正削除の履歴・設定（復元や監査用の元データ）",
+      "申請一覧.csv … すべての申請の一覧（Excelで開けます）",
+      "領収書一覧.csv … 領収書と申請の対応表",
+      "領収書/ … 領収書ファイル（利用日_支払先_申請ID）",
+      "",
+      "■ 保存について",
+      "帳簿・証憑は原則7年間（欠損金のある年度は10年間）の保存が必要です。",
+      "このZIPは社内の共有ドライブなど、アプリとは別の場所に保管してください。"
+    ].join("\r\n"));
+    setBk("ZIPファイルを作成しています…");
+    const blob=await zip.generateAsync({type:"blob", compression:"DEFLATE"});
+    const filename=`経費精算_バックアップ_${todayStr()}.zip`;
+    if(S.demo){ setBk(`プレビューのため保存はしません（${all.length}件・${Math.ceil(blob.size/1024)}KB のZIPを作成できました）`); S.lastBackupBlob=blob; }
+    else {
+      try{ await S.downloads.save({filename, data:blob}); }
+      catch(e){ if(e&&e.code==="declined"){ setBk("保存をキャンセルしました"); return; } throw e; }
+      const meta={at:Date.now(), by:S.uid, count:all.length, files:S.bkFiles?withRc.length-failed.length:0};
+      try{ await enqueue("meta/backup", ()=>S.db.doc("meta/backup").set(meta)); S.backupMeta=meta; }catch(e){}
+      setBk(failed.length?`保存しました。領収書${failed.length}件は取得できなかったため、一覧に記録しています。`:"保存しました");
+    }
+  }catch(e){
+    setBk(""); toast(e&&e.message==="jszip" ? "ZIP作成の部品を読み込めませんでした。通信状況を確認してください。" : "バックアップを作成できませんでした："+errMsg(e), true);
+  }finally{ S.busy=""; draw(); }
+}
+
 async function exportCsv(){
   const list=rows().filter(r=>(r.st==="approved"||r.st==="paid") && ymOf(r.it.date)===S.month)
     .sort((a,b)=>(a.it.date||"").localeCompare(b.it.date||""));
@@ -957,9 +1184,7 @@ async function exportCsv(){
     });
     filename=`経費仕訳_${S.month}.csv`;
   } else {
-    const head=["利用日","申請者","勘定科目","支払先","内容・目的","区間","金額（税込）","10%対象（税込）","消費税10%","8%対象（税込）","消費税8%","対象外","インボイス登録番号","領収書","状態","承認者","承認日時","精算日時","申請ID"];
-    lines.push(head.map(csvCell).join(","));
-    list.forEach(r=>{ const t=taxSplit(r.it); lines.push([r.it.date,nameOf(r.uid),r.it.category,r.it.payee,r.it.purpose,r.it.route,r.it.amount,t.g10,taxOf(t.g10,10),t.g8,taxOf(t.g8,8),t.gx,r.it.invoiceNo,r.it.receipt?"あり":"なし",STATUS[r.st].label,nameOf(r.rv&&r.rv.by),fmtTs(r.rv&&r.rv.at),r.st==="paid"?fmtTs(r.rv.paidAt):"",r.id].map(csvCell).join(",")); });
+    lines.push(...detailLines(list));
     filename=`経費精算_${S.month}.csv`;
   }
   const text="﻿"+lines.join("\r\n")+"\r\n";
@@ -1034,7 +1259,12 @@ async function init(){
   const timer=setTimeout(()=>{ if(!got){ setBanner("データに接続できません。通信状況を確認してください。表示が古い可能性があります。", true); } },10000);
   const ok=snap=>{ if(!snap.metadata.fromCache && !got){ got=true; clearTimeout(timer); if($("#banner").classList.contains("bad") && S.uid && S.canWrite) setBanner(""); } };
   const fail=e=>{ clearTimeout(timer); got=true; if(e && e.code==="revoked") setBanner("アクセス権が変更されました。", true); else setBanner("データを読み込めませんでした。ページを開き直してください。", true); };
-  db.collection("expenses").onSnapshot(snap=>{ const m={}; snap.docs.forEach(d=>{ if(d.exists) m[d.id]=d.data(); }); S.exp=m; S.mode="live"; ok(snap); render(); }, fail);
+  let archStarted=false;
+  db.collection("expenses").onSnapshot(snap=>{
+    const m={}; snap.docs.forEach(d=>{ if(d.exists) m[d.id]=d.data(); }); S.exp=m; S.mode="live"; ok(snap); render();
+    if(!archStarted && !snap.metadata.fromCache){ archStarted=true; loadArchives(); }
+  }, fail);
+  if(S.isAdmin) db.doc("meta/backup").onSnapshot(snap=>{ S.backupMeta=snap.exists?snap.data():null; render(); }, ()=>{});
   db.collection("reviews").onSnapshot(snap=>{ const m={}; snap.docs.forEach(d=>{ if(d.exists) m[d.id]=d.data(); }); S.rev=m; render(); }, fail);
   db.doc("settings/main").onSnapshot(snap=>{
     const d=snap.exists?snap.data():{};
