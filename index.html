@@ -198,6 +198,14 @@ td.r,th.r{text-align:right}
 .modal-scrim{position:fixed;inset:0;background:rgba(10,15,25,.45);z-index:59}
 .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--ink);color:var(--surface);padding:10px 16px;border-radius:8px;z-index:70;font-size:14px;box-shadow:var(--shadow);max-width:calc(100% - 32px)}
 .toast.bad{background:var(--bad);color:#fff}
+.search{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px 12px;padding:12px 14px;border-bottom:1px solid var(--line);align-items:end}
+.search .field label{font-size:12px;color:var(--muted)}
+.search .range{display:flex;align-items:center;gap:6px}
+.search .range input{min-width:0;flex:1}
+.search .hits{font-size:12px;color:var(--muted);display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.timeline .ch{display:block;color:var(--muted);margin-top:2px;font-size:12px}
+.timeline .ch b{font-weight:500;color:var(--ink)}
+.taxline{font-size:12px;color:var(--muted)}
 </style>
 </head>
 <body>
@@ -229,21 +237,26 @@ const DEFAULT_SETTINGS = {
   company: "",
   categories: ["交通費","宿泊費","会議費","交際費","消耗品費","通信費","書籍・研修費","その他"],
   receiptMin: 3000,
-  allowSelfApprove: false
+  allowSelfApprove: false,
+  creditAccount: "未払金"
 };
+const TAX = {"10":"10%", "8":"8%（軽減税率）", "mix":"10%と8%が混在", "none":"対象外（非課税・不課税）"};
+const TAX_KUBUN = {g10:"課税仕入 10%", g8:"課税仕入 8%（軽減）", gx:"対象外"};
+const HIST_FIELDS = [["date","利用日"],["category","勘定科目"],["amount","金額"],["taxRate","税率"],["amount8","うち8%対象"],["payee","支払先"],["route","区間"],["purpose","内容・目的"],["invoiceNo","インボイス番号"],["receipt","領収書"]];
 const STATUS = {
   draft:{label:"下書き",cls:"s-draft"},
   submitted:{label:"承認待ち",cls:"s-sub"},
   rejected:{label:"差戻し",cls:"s-rej"},
   approved:{label:"承認済",cls:"s-ok"},
-  paid:{label:"精算済",cls:"s-paid"}
+  paid:{label:"精算済",cls:"s-paid"},
+  deleted:{label:"削除済",cls:"s-draft"}
 };
 const S = {
   mode:"loading", demo:false, db:null, user:null, assets:null, downloads:null,
   uid:null, me:null, isAdmin:false, canWrite:true,
   exp:{}, rev:{}, settings:{...DEFAULT_SETTINGS}, names:{},
   tab:"mine", mineFilter:"all", apprFilter:"submitted", month:"", sel:new Set(),
-  openDetail:null
+  openDetail:null, q:{from:"",to:"",min:"",max:"",text:""}, csvFmt:"detail", visibleSubmitted:[]
 };
 
 /* ---------- helpers ---------- */
@@ -266,22 +279,88 @@ function changedAfterApproval(it, rv, st){
   if(st!=="approved" && st!=="paid") return false;
   if(!rv) return false;
   if((it.updatedAt||0) > (rv.at||0)) return true;
-  return !!(rv.snap && (rv.snap.amount!==it.amount || rv.snap.date!==it.date || rv.snap.category!==it.category));
+  if(!rv.snap) return false;
+  if(rv.snap.amount!==it.amount || rv.snap.date!==it.date || rv.snap.category!==it.category) return true;
+  return "taxRate" in rv.snap && (rv.snap.taxRate!==(it.taxRate||"10") || (Number(rv.snap.amount8)||0)!==(Number(it.amount8)||0));
 }
 function needsReceipt(it){ return (Number(it.amount)||0) >= (Number(S.settings.receiptMin)||0) && Number(S.settings.receiptMin)>0; }
-function rows(uidFilter){
+function rows(uidFilter, withDeleted){
   const out=[];
   for(const uid in S.exp){
     if(uidFilter && uid!==uidFilter) continue;
     const items=(S.exp[uid]&&S.exp[uid].items)||{};
     for(const id in items){
       const it=items[id]; if(!it || typeof it!=="object") continue;
+      if(it.deleted && !withDeleted) continue;
       const rv=S.rev[uid]&&S.rev[uid].items&&S.rev[uid].items[id];
-      const st=statusOf(it,rv);
+      const st=it.deleted ? "deleted" : statusOf(it,rv);
       out.push({uid,id,it,rv,st});
     }
   }
   return out;
+}
+/* 税率区分：税込金額を 10% / 8% / 対象外 に分ける（旧データは10%扱い） */
+function taxSplit(it){
+  const a=Number(it.amount)||0, r=it.taxRate||"10";
+  if(r==="8") return {g10:0,g8:a,gx:0};
+  if(r==="none") return {g10:0,g8:0,gx:a};
+  if(r==="mix"){ const e=Math.min(a,Math.max(0,Number(it.amount8)||0)); return {g10:a-e,g8:e,gx:0}; }
+  return {g10:a,g8:0,gx:0};
+}
+const taxOf=(gross,rate)=>Math.floor(gross*rate/(100+rate));
+function taxSummary(it){
+  const t=taxSplit(it), parts=[];
+  if(t.g10) parts.push(`10%対象 ${yen(t.g10)}（うち消費税 ${yen(taxOf(t.g10,10))}）`);
+  if(t.g8) parts.push(`8%対象 ${yen(t.g8)}（うち消費税 ${yen(taxOf(t.g8,8))}）`);
+  if(t.gx) parts.push(`対象外 ${yen(t.gx)}`);
+  return parts.join(" ／ ") || "—";
+}
+/* 検索（取引日・金額・取引先など） */
+function qActive(){ const q=S.q; return !!(q.from||q.to||q.min!==""||q.max!==""||q.text); }
+function matchQ(r){
+  const q=S.q, it=r.it, a=Number(it.amount)||0;
+  if(q.from && (it.date||"")<q.from) return false;
+  if(q.to && (it.date||"")>q.to) return false;
+  if(q.min!=="" && a<Number(q.min)) return false;
+  if(q.max!=="" && a>Number(q.max)) return false;
+  if(q.text){
+    const hay=[it.payee,it.purpose,it.route,it.category,it.invoiceNo,it.note,nameOf(r.uid)].join(" ").toLowerCase();
+    if(!q.text.toLowerCase().split(/\s+/).filter(Boolean).every(w=>hay.includes(w))) return false;
+  }
+  return true;
+}
+function searchBar(hit,total){
+  const q=S.q;
+  return `<div class="search" role="search" aria-label="申請の検索">
+    <div class="field"><label for="qText">取引先・内容・申請者</label><input type="text" id="qText" value="${esc(q.text)}" placeholder="例：JR、A社"></div>
+    <div class="field"><label for="qFrom">取引日（利用日）</label><div class="range"><input type="date" id="qFrom" value="${esc(q.from)}" aria-label="取引日（から）"><span>〜</span><input type="date" id="qTo" value="${esc(q.to)}" aria-label="取引日（まで）"></div></div>
+    <div class="field"><label for="qMin">金額（円）</label><div class="range"><input type="number" id="qMin" min="0" inputmode="numeric" value="${esc(q.min)}" placeholder="下限" aria-label="金額の下限"><span>〜</span><input type="number" id="qMax" min="0" inputmode="numeric" value="${esc(q.max)}" placeholder="上限" aria-label="金額の上限"></div></div>
+    <div class="hits">${qActive()?`<span>${hit}件 / ${total}件</span><button type="button" class="btn sm" data-act="qClear">条件をクリア</button>`:`<span>条件を入れると絞り込みます</span>`}</div>
+  </div>`;
+}
+/* 訂正・削除の履歴 */
+function histVal(k,v){
+  if(k==="receipt") return v ? (v.name||"添付あり") : "なし";
+  if(k==="amount"||k==="amount8") return yen(v);
+  if(k==="taxRate") return TAX[v||"10"]||v;
+  return v==null||v==="" ? "（空欄）" : String(v);
+}
+function diffItem(a,b){
+  const ch=[];
+  for(const [k,label] of HIST_FIELDS){
+    let x=a[k], y=b[k];
+    if(k==="receipt"){ x=x?(x.id||x.name||"1"):""; y=y?(y.id||y.name||"1"):""; }
+    if(k==="taxRate"){ x=x||"10"; y=y||"10"; }
+    if(k==="amount8"){ x=Number(x)||0; y=Number(y)||0; }
+    if(String(x??"")!==String(y??"")) ch.push({f:label, o:histVal(k,a[k]), n:histVal(k,b[k])});
+  }
+  return ch;
+}
+function withHist(item, entry){
+  const seed = item.submittedAt && entry.kind!=="submit" && entry.kind!=="resubmit";
+  const h=Array.isArray(item.history)?item.history.slice(-49):(seed?[{at:item.submittedAt,by:S.uid,kind:"submit"}]:[]);
+  h.push({at:Date.now(), by:S.uid, ...entry});
+  return {...item, history:h};
 }
 function nameOf(id){
   if(!id) return "—";
@@ -346,7 +425,18 @@ async function deleteItem(uid, id){
     await ref.set(data);
   });
 }
-async function saveReview(uid, id, rv){
+async function saveReview(uid, id, rvIn){
+  const prev=S.rev[uid]&&S.rev[uid].items&&S.rev[uid].items[id];
+  const ps=prev&&prev.status;
+  const act = rvIn.status==="approved" ? (ps==="paid"?"unpaid":"approve") : rvIn.status==="rejected" ? "reject" : rvIn.status==="paid" ? "paid" : "undo";
+  const log=(prev&&Array.isArray(prev.log)?prev.log.slice(-49):[]);
+  if(prev && !Array.isArray(prev.log) && prev.at){
+    const la = prev.status==="rejected" ? "reject" : "approve";
+    log.push({at:prev.at, by:prev.by||"", act:la, comment:prev.comment||""});
+    if(prev.status==="paid" && prev.paidAt) log.push({at:prev.paidAt, by:prev.paidBy||prev.by||"", act:"paid", comment:""});
+  }
+  log.push({at:Date.now(), by:S.uid, act, comment:(act==="approve"||act==="reject")?(rvIn.comment||""):""});
+  const rv={...rvIn, log};
   if(S.demo){ (S.rev[uid] ||= {items:{}}).items[id]=rv; render(); return; }
   await mergeDoc("reviews/"+uid, id, rv);
 }
@@ -376,8 +466,7 @@ async function render(){
 async function resolveNames(){
   if(S.demo || !S.user) return;
   const ids=new Set(Object.keys(S.exp));
-  Object.values(S.rev).forEach(r=>Object.values((r&&r.items)||{}).forEach(v=>{ if(v&&v.by) ids.add(v.by); if(v&&v.paidBy) ids.add(v.paidBy); }));
-  if(S.uid) ids.add(S.uid);
+  Object.values(S.rev).forEach(r=>Object.values((r&&r.items)||{}).forEach(v=>{ if(v&&v.by) ids.add(v.by); if(v&&v.paidBy) ids.add(v.paidBy); if(v&&Array.isArray(v.log)) v.log.forEach(l=>{ if(l&&l.by) ids.add(l.by); }); }));  if(S.uid) ids.add(S.uid);
   if(!ids.size) return;
   try{ const ps=await S.user.profiles([...ids]); for(const id in ps){ if(ps[id].name) S.names[id]=ps[id].name; } }catch(e){}
 }
@@ -391,11 +480,14 @@ function draw(){
   const pc=$("#pendingCount"); pc.textContent=pend; pc.classList.toggle("hidden",!pend);
   drawWho();
   const v=$("#view");
+  const ae=document.activeElement, aid=ae&&v.contains(ae)&&ae.id;
+  let selS=null, selE=null; try{ if(aid){ selS=ae.selectionStart; selE=ae.selectionEnd; } }catch(e){}
   if(S.tab==="mine") v.innerHTML=viewMine();
   else if(S.tab==="approve") v.innerHTML=viewApprove();
   else if(S.tab==="report") v.innerHTML=viewReport();
   else v.innerHTML=viewSetup();
   bindView();
+  if(aid){ const el=document.getElementById(aid); if(el){ el.focus(); try{ if(selS!=null) el.setSelectionRange(selS,selE); }catch(e){} } }
   if(S.openDetail) openDetail(S.openDetail.uid, S.openDetail.id, true);
 }
 function drawWho(){
@@ -413,7 +505,8 @@ function viewMine(){
   const ym=ymOf(todayStr());
   const paidThisMonth=by("paid").filter(r=>r.rv && ymOf(todayStr(new Date(r.rv.paidAt||r.rv.at)))===ym);
   const counts={all:mine.length}; Object.keys(STATUS).forEach(k=>counts[k]=by(k).length);
-  const list=(S.mineFilter==="all"?mine:by(S.mineFilter)).sort((a,b)=>(b.it.date||"").localeCompare(a.it.date||"") || (b.it.createdAt||0)-(a.it.createdAt||0));
+  const base=(S.mineFilter==="all"?mine:by(S.mineFilter));
+  const list=base.filter(matchQ).sort((a,b)=>(b.it.date||"").localeCompare(a.it.date||"") || (b.it.createdAt||0)-(a.it.createdAt||0));
   const canAdd = S.uid && S.canWrite;
   const chips=[["all","すべて"],["draft","下書き"],["submitted","承認待ち"],["rejected","差戻し"],["approved","承認済"],["paid","精算済"]]
     .map(([k,l])=>`<button class="chip" data-mf="${k}" aria-pressed="${S.mineFilter===k}">${l}<span class="n">${counts[k]||0}</span></button>`).join("");
@@ -423,7 +516,7 @@ function viewMine(){
       <ol><li>「経費を登録」から利用日・金額・内容を入力します</li><li>領収書の写真かPDFを添付します（${yen(S.settings.receiptMin)}以上は必須）</li><li>「申請する」を押すと承認者に届きます。承認後、精算されると「精算済」になります</li></ol>
       ${canAdd?`<button class="btn primary" data-act="new">＋ 経費を登録</button>`:""}</div>`;
   } else if(!list.length){
-    table=`<div class="empty">この状態の申請はありません</div>`;
+    table=`<div class="empty">${base.length?"検索条件に合う申請はありません":"この状態の申請はありません"}</div>`;
   } else {
     table=`<div class="tbl-wrap"><table><thead><tr><th>利用日</th><th>科目</th><th>内容</th><th class="r">金額</th><th>領収書</th><th>状態</th></tr></thead><tbody>
     ${list.map(r=>`<tr data-open="${esc(r.uid)}|${esc(r.id)}">
@@ -446,7 +539,7 @@ function viewMine(){
     <div class="panel-head"><h2>自分の申請</h2>
       <div class="chips">${chips}</div>
       ${canAdd?`<button class="btn primary" data-act="new">＋ 経費を登録</button>`:""}
-    </div>${table}
+    </div>${mine.length?searchBar(list.length,base.length):""}${table}
   </section>`;
 }
 
@@ -454,15 +547,19 @@ function viewMine(){
 function viewApprove(){
   const all=rows().filter(r=>r.st!=="draft");
   const f=S.apprFilter;
-  const counts={}; ["submitted","approved","rejected","paid"].forEach(k=>counts[k]=all.filter(r=>r.st===k).length); counts.all=all.length;
-  let list=f==="all"?all:all.filter(r=>r.st===f);
+  const del=rows(null,true).filter(r=>r.st==="deleted");
+  const counts={}; ["submitted","approved","rejected","paid"].forEach(k=>counts[k]=all.filter(r=>r.st===k).length); counts.all=all.length; counts.deleted=del.length;
+  const base=f==="deleted"?del:f==="all"?all:all.filter(r=>r.st===f);
+  let list=base.filter(matchQ);
   list.sort((a,b)=> f==="submitted" ? (a.it.submittedAt||0)-(b.it.submittedAt||0) : (b.it.submittedAt||0)-(a.it.submittedAt||0));
   for(const k of [...S.sel]){ if(!list.some(r=>r.uid+"|"+r.id===k && r.st==="submitted")) S.sel.delete(k); }
-  const chips=[["submitted","承認待ち"],["approved","承認済（未精算）"],["rejected","差戻し"],["paid","精算済"],["all","すべて"]]
+  S.visibleSubmitted=list.filter(r=>r.st==="submitted").map(r=>r.uid+"|"+r.id);
+  const chips=[["submitted","承認待ち"],["approved","承認済（未精算）"],["rejected","差戻し"],["paid","精算済"],["all","すべて"],["deleted","削除済"]]
+    .filter(([k])=>k!=="deleted"||counts.deleted)
     .map(([k,l])=>`<button class="chip" data-af="${k}" aria-pressed="${f===k}">${l}<span class="n">${counts[k]}</span></button>`).join("");
   const showCheck=f==="submitted" && list.length>0;
   const selRows=list.filter(r=>S.sel.has(r.uid+"|"+r.id));
-  const body = !list.length ? `<div class="empty">${f==="submitted"?"承認待ちの申請はありません":"該当する申請はありません"}</div>` :
+  const body = !list.length ? `<div class="empty">${base.length?"検索条件に合う申請はありません":f==="submitted"?"承認待ちの申請はありません":"該当する申請はありません"}</div>` :
   `<div class="tbl-wrap"><table><thead><tr>${showCheck?`<th><input type="checkbox" id="selAll" aria-label="すべて選択" ${selRows.length===list.length?"checked":""}></th>`:""}
     <th>申請者</th><th>申請日</th><th>利用日</th><th>科目</th><th>内容</th><th class="r">金額</th><th>領収書</th><th>状態</th></tr></thead><tbody>
     ${list.map(r=>{
@@ -487,7 +584,7 @@ function viewApprove(){
     <div class="tile t-ok"><span class="k">承認済・精算待ち</span><span class="v num">${yen(sum(all.filter(r=>r.st==="approved")))}</span><span class="s">${counts.approved}件</span></div>
     <div class="tile t-rej"><span class="k">差戻し中</span><span class="v num">${counts.rejected}件</span><span class="s">申請者の修正待ち</span></div>
   </section>
-  <section class="panel"><div class="panel-head"><h2>申請一覧</h2><div class="chips">${chips}</div></div>${body}</section>`;
+  <section class="panel"><div class="panel-head"><h2>申請一覧</h2><div class="chips">${chips}</div></div>${searchBar(list.length,base.length)}${body}</section>`;
 }
 
 /* ---------- 集計 ---------- */
@@ -500,8 +597,16 @@ function viewReport(){
   const catArr=Object.entries(cats).sort((a,b)=>b[1]-a[1]); const max=Math.max(1,...catArr.map(c=>c[1]));
   const people={}; valid.forEach(r=>{ const p=people[r.uid] ||= {n:0,pending:0,approved:0,paid:0,approvedRows:[]}; p.n++; const a=Number(r.it.amount)||0; if(r.st==="submitted")p.pending+=a; if(r.st==="approved"){p.approved+=a;p.approvedRows.push(r);} if(r.st==="paid")p.paid+=a; });
   const pArr=Object.entries(people).sort((a,b)=>(b[1].approved+b[1].paid+b[1].pending)-(a[1].approved+a[1].paid+a[1].pending));
+  const tx={g10:0,g8:0,gx:0}; inM.filter(r=>r.st==="approved"||r.st==="paid").forEach(r=>{ const t=taxSplit(r.it); tx.g10+=t.g10; tx.g8+=t.g8; tx.gx+=t.gx; });
+  const taxPanel=`<section class="panel"><div class="panel-head"><h2>税率別（承認済・精算済）</h2></div>
+    <div class="tbl-wrap"><table><thead><tr><th>区分</th><th class="r">対象額（税込）</th><th class="r">うち消費税</th></tr></thead><tbody>
+      <tr style="cursor:default"><td>${TAX_KUBUN.g10}</td><td class="r num">${yen(tx.g10)}</td><td class="r num">${yen(taxOf(tx.g10,10))}</td></tr>
+      <tr style="cursor:default"><td>${TAX_KUBUN.g8}</td><td class="r num">${yen(tx.g8)}</td><td class="r num">${yen(taxOf(tx.g8,8))}</td></tr>
+      <tr style="cursor:default"><td>${TAX_KUBUN.gx}</td><td class="r num">${yen(tx.gx)}</td><td class="r num">—</td></tr>
+    </tbody></table></div><p class="taxline" style="padding:0 14px 12px;margin:0">消費税は税込金額から1円未満切り捨てで計算した目安です。正式な税額は領収書の記載を優先してください。</p></section>`;
   return `<section class="panel"><div class="panel-head"><h2>${fmtMonth(S.month)}の集計</h2>
     <div class="field" style="flex-direction:row;align-items:center;gap:8px"><label for="monthPick">対象月（利用日）</label><input type="month" id="monthPick" value="${esc(S.month)}" style="width:auto"></div>
+    <div class="field" style="flex-direction:row;align-items:center;gap:8px"><label for="csvFmt">CSVの形式</label><select id="csvFmt" style="width:auto"><option value="detail" ${S.csvFmt==="detail"?"selected":""}>明細（一覧）</option><option value="journal" ${S.csvFmt==="journal"?"selected":""}>仕訳（会計ソフト取込用）</option></select></div>
     <button class="btn" data-act="csv">CSVを保存</button></div>
     <div style="padding:14px"><div class="tiles">
       <div class="tile"><span class="k">申請総額（差戻し除く）</span><span class="v num">${yen(sum(valid))}</span><span class="s">${valid.length}件</span></div>
@@ -519,7 +624,7 @@ function viewReport(){
         <td>${p.approvedRows.length?`<button class="btn sm" data-paid="${esc(uid)}">精算済にする</button>`:""}</td></tr>`).join("")}
       </tbody></table></div>`:`<div class="empty">この月の申請はありません</div>`}
     </section>
-  </div>`;
+  </div>${taxPanel}`;
 }
 
 /* ---------- 設定 ---------- */
@@ -530,6 +635,7 @@ function viewSetup(){
     <div class="field"><label for="sCompany">会社名（画面の見出しに表示）</label><input type="text" id="sCompany" value="${esc(s.company)}" maxlength="40" placeholder="例：株式会社サンプル"></div>
     <div class="field"><label for="sCats">勘定科目（1行に1つ）</label><textarea id="sCats" rows="8">${esc((s.categories||[]).join("\n"))}</textarea><span class="hint">申請フォームの選択肢になります。名前を変えても過去の申請の科目は変わりません。</span></div>
     <div class="field"><label for="sMin">領収書を必須にする金額（円以上）</label><input type="number" id="sMin" min="0" step="1" value="${esc(s.receiptMin)}"><span class="hint">0 にすると領収書は任意になります。</span></div>
+    <div class="field"><label for="sCredit">仕訳CSVの貸方勘定科目</label><input type="text" id="sCredit" value="${esc(s.creditAccount||"未払金")}" maxlength="20"><span class="hint">立替経費の精算に使う科目です（例：未払金、未払費用、現金）。補助科目には申請者名が入ります。</span></div>
     <label class="check"><input type="checkbox" id="sSelf" ${s.allowSelfApprove?"checked":""}> 承認者が自分の申請を承認できるようにする（承認者が1人だけの場合など）</label>
     <div><button class="btn primary" type="submit">設定を保存</button></div>
   </form></section>
@@ -542,6 +648,10 @@ function viewSetup(){
     <p>申請者が登録して申請 → 承認者が内容と領収書を確認して承認または差戻し → 振込後に「集計・出力」で精算済にする → 月ごとにCSVで会計ソフトへ。</p>
     <h3>注意</h3>
     <p>承認後に申請者が内容を変更すると「承認後に変更あり」と表示されます。CSVは利用日の月で集計します。</p>
+    <h3>電子帳簿保存法（電子取引・スキャナ保存）について</h3>
+    <ul><li><strong>検索</strong>：「承認」画面の検索欄で、取引日（利用日）の範囲・金額の範囲・取引先を組み合わせて探せます。</li>
+    <li><strong>訂正・削除の履歴</strong>：一度申請した経費は、修正すると変更前と変更後の値が、削除すると削除の記録が残ります（申請の詳細の「履歴」に表示）。削除した申請は「承認」画面の「削除済」で確認できます。</li>
+    <li><strong>事務処理規程</strong>：アプリとは別に、社内で「電子取引データの訂正及び削除の防止に関する事務処理規程」を定めて備え付けてください（国税庁がひな形を公開しています）。</li></ul>
   </div></section>`;
 }
 
@@ -560,7 +670,15 @@ function bindView(){
     else openDetail(uid,id);
   });
   v.querySelectorAll("[data-sel]").forEach(c=>c.onchange=()=>{ c.checked?S.sel.add(c.dataset.sel):S.sel.delete(c.dataset.sel); draw(); });
-  const sa=$("#selAll"); if(sa) sa.onchange=()=>{ const list=rows().filter(r=>r.st==="submitted"); if(sa.checked) list.forEach(r=>S.sel.add(r.uid+"|"+r.id)); else S.sel.clear(); draw(); };
+  const sa=$("#selAll"); if(sa) sa.onchange=()=>{ if(sa.checked) S.visibleSubmitted.forEach(k=>S.sel.add(k)); else S.sel.clear(); draw(); };
+  [["qText","text"],["qFrom","from"],["qTo","to"],["qMin","min"],["qMax","max"]].forEach(([id,key])=>{
+    const el=$("#"+id); if(!el) return;
+    const apply=()=>{ if(S.q[key]===el.value) return; S.q[key]=el.value; draw(); };
+    if(el.type==="text"||el.type==="number"){ el.oninput=()=>{ clearTimeout(bindView._qt); bindView._qt=setTimeout(apply,300); }; }
+    el.onchange=apply;
+  });
+  const qc=v.querySelector("[data-act=qClear]"); if(qc) qc.onclick=()=>{ S.q={from:"",to:"",min:"",max:"",text:""}; draw(); };
+  const cf=$("#csvFmt"); if(cf) cf.onchange=()=>{ S.csvFmt=cf.value; };
   const ba=v.querySelector("[data-act=bulkApprove]"); if(ba) ba.onclick=bulkApprove;
   const mp=$("#monthPick"); if(mp) mp.onchange=()=>{ if(mp.value){S.month=mp.value;draw();} };
   const csv=v.querySelector("[data-act=csv]"); if(csv) csv.onclick=exportCsv;
@@ -569,7 +687,7 @@ function bindView(){
     e.preventDefault();
     const cats=$("#sCats").value.split("\n").map(s=>s.trim()).filter(Boolean);
     if(!cats.length){ toast("勘定科目を1つ以上入力してください",true); return; }
-    const obj={company:$("#sCompany").value.trim().slice(0,40), categories:[...new Set(cats)].slice(0,50), receiptMin:Math.max(0,Math.floor(Number($("#sMin").value)||0)), allowSelfApprove:$("#sSelf").checked};
+    const obj={company:$("#sCompany").value.trim().slice(0,40), categories:[...new Set(cats)].slice(0,50), receiptMin:Math.max(0,Math.floor(Number($("#sMin").value)||0)), allowSelfApprove:$("#sSelf").checked, creditAccount:$("#sCredit").value.trim().slice(0,20)||"未払金"};
     try{ await saveSettings(obj); toast("設定を保存しました"); }catch(err){ toast(errMsg(err),true); }
   };
 }
@@ -583,7 +701,9 @@ function openForm(ref){
   const existing = ref ? S.exp[ref.uid].items[ref.id] : null;
   const rv = ref && S.rev[ref.uid] && S.rev[ref.uid].items && S.rev[ref.uid].items[ref.id];
   const st = existing ? statusOf(existing,rv) : "draft";
-  const it = existing ? {...existing} : {id:newId(), date:todayStr(), category:S.settings.categories[0]||"その他", amount:"", payee:"", purpose:"", route:"", invoiceNo:"", receipt:null, note:"", state:"draft", createdAt:Date.now()};
+  const it = existing ? {...existing} : {id:newId(), date:todayStr(), category:S.settings.categories[0]||"その他", amount:"", taxRate:"10", amount8:0, payee:"", purpose:"", route:"", invoiceNo:"", receipt:null, note:"", state:"draft", createdAt:Date.now()};
+  const tr0 = it.taxRate || "10";
+  if(existing && existing.submittedAt && !Array.isArray(existing.history)) it.history=[{at:existing.submittedAt,by:ref.uid,kind:"submit"}];
   let receipt = it.receipt || null;
   const cats=[...S.settings.categories]; if(it.category && !cats.includes(it.category)) cats.push(it.category);
   $("#drawerRoot").innerHTML=`<div class="scrim" data-close></div>
@@ -600,6 +720,11 @@ function openForm(ref){
           <div class="field"><label for="fAmount">金額（税込・円）</label><input type="number" id="fAmount" inputmode="numeric" min="1" step="1" value="${esc(it.amount)}" placeholder="0"><span class="err" id="eAmount"></span></div>
           <div class="field"><label for="fPayee">支払先</label><input type="text" id="fPayee" maxlength="60" value="${esc(it.payee)}" placeholder="例：JR東日本、○○商店"><span class="err" id="ePayee"></span></div>
         </div>
+        <div class="row2">
+          <div class="field"><label for="fTax">消費税率</label><select id="fTax">${Object.entries(TAX).map(([k,l])=>`<option value="${k}" ${k===tr0?"selected":""}>${esc(l)}</option>`).join("")}</select><span class="hint">飲食料品（酒類・外食を除く）や新聞は8%です。</span></div>
+          <div class="field" id="t8Field"><label for="fAmt8">うち8%対象の金額（税込・円）</label><input type="number" id="fAmt8" inputmode="numeric" min="1" step="1" value="${esc(tr0==="mix"?it.amount8:"")}" placeholder="0"><span class="err" id="eAmt8"></span></div>
+        </div>
+        <div class="taxline" id="taxCalc" aria-live="polite"></div>
         <div class="field" id="routeField"><label for="fRoute">区間</label><input type="text" id="fRoute" maxlength="80" value="${esc(it.route)}" placeholder="例：東京 → 新大阪（往復）"></div>
         <div class="field"><label for="fPurpose">内容・目的</label><textarea id="fPurpose" maxlength="300" placeholder="例：A社との打ち合わせのため訪問">${esc(it.purpose)}</textarea><span class="err" id="ePurpose"></span></div>
         <div class="field"><label for="fInvoice">適格請求書（インボイス）登録番号</label><input type="text" id="fInvoice" maxlength="14" value="${esc(it.invoiceNo)}" placeholder="T1234567890123（任意）" autocomplete="off"><span class="hint">領収書に「T」から始まる13桁の番号があれば入力します。</span><span class="err" id="eInvoice"></span></div>
@@ -618,6 +743,13 @@ function openForm(ref){
   root.querySelectorAll("[data-close]").forEach(b=>b.onclick=closeDrawer);
   const toggleRoute=()=>$("#routeField").classList.toggle("hidden", $("#fCat").value!=="交通費" && !$("#fRoute").value);
   $("#fCat").onchange=toggleRoute; toggleRoute();
+  const taxUi=()=>{
+    const r=$("#fTax").value;
+    $("#t8Field").classList.toggle("hidden", r!=="mix");
+    const a=Math.round(Number($("#fAmount").value)||0);
+    $("#taxCalc").textContent = a>0 ? "内訳の目安："+taxSummary({amount:a,taxRate:r,amount8:Math.round(Number($("#fAmt8").value)||0)}) : "";
+  };
+  $("#fTax").onchange=taxUi; $("#fAmount").addEventListener("input",taxUi); $("#fAmt8").oninput=taxUi; taxUi();
   const hint=()=>{ const min=Number(S.settings.receiptMin)||0; $("#rcHint").textContent = min>0 ? `${yen(min)}以上の経費は領収書が必要です。JPEG・PNG・PDF（20MBまで）。` : "JPEG・PNG・PDF（20MBまで）。"; };
   hint();
   const drawUpload=(busy)=>{
@@ -646,6 +778,8 @@ function openForm(ref){
   const collect=()=>({ ...it,
     date:$("#fDate").value, category:$("#fCat").value,
     amount: $("#fAmount").value==="" ? 0 : Math.round(Number($("#fAmount").value)),
+    taxRate: $("#fTax").value,
+    amount8: $("#fTax").value==="mix" ? Math.round(Number($("#fAmt8").value)||0) : 0,
     payee:$("#fPayee").value.trim(), route:$("#fRoute").value.trim(), purpose:$("#fPurpose").value.trim(),
     invoiceNo:$("#fInvoice").value.trim().toUpperCase(), note:$("#fNote").value.trim(), receipt:receipt||null,
     updatedAt:Date.now() });
@@ -653,6 +787,7 @@ function openForm(ref){
     const errs={};
     if(x.invoiceNo && !/^T\d{13}$/.test(x.invoiceNo)) errs.Invoice="「T」＋13桁の数字で入力してください（例：T1234567890123）";
     if(!Number.isFinite(x.amount) || x.amount<0 || x.amount>99999999) errs.Amount="正しい金額を入力してください";
+    if(x.taxRate==="mix" && (full || x.amount8) && !(x.amount8>0 && x.amount8<x.amount)) errs.Amt8="1円以上、合計金額より小さい金額を入力してください";
     if(full){
       if(!x.date) errs.Date="利用日を入力してください"; else if(x.date>todayStr()) errs.Date="未来の日付は申請できません";
       if(!(x.amount>0)) errs.Amount="1円以上の金額を入力してください";
@@ -660,24 +795,37 @@ function openForm(ref){
       if(!x.purpose) errs.Purpose="内容・目的を入力してください";
       if(!x.receipt && needsReceipt(x)) errs.Receipt=`${yen(S.settings.receiptMin)}以上の経費には領収書の添付が必要です`;
     }
-    ["Date","Amount","Payee","Purpose","Invoice","Receipt"].forEach(k=>{ const el=$("#e"+k); if(el) el.textContent=errs[k]||""; });
+    ["Date","Amount","Amt8","Payee","Purpose","Invoice","Receipt"].forEach(k=>{ const el=$("#e"+k); if(el) el.textContent=errs[k]||""; });
     const first=Object.keys(errs)[0]; if(first){ const el=$("#f"+(first==="Receipt"?"File":first)); if(el&&el.focus) el.focus(); }
     return !first;
   };
   const busy=b=>["fDraft","fSubmit","fDelete"].forEach(id=>{const el=$("#"+id); if(el) el.disabled=b;});
+  /* 一度でも申請した経費は、変更内容を履歴に残す */
+  const tracked = !!(existing && existing.submittedAt);
+  const recordEdit=(x)=>{ if(!tracked) return x; const ch=diffItem(existing,x); return ch.length ? withHist(x,{kind:"edit",changes:ch}) : x; };
   $("#fDraft").onclick=async()=>{
-    const x=collect(); if(!validate(x,false)) return;
-    x.state="draft";
+    let x=collect(); if(!validate(x,false)) return;
+    x.state="draft"; x=recordEdit(x);
     busy(true); try{ await saveItem(S.uid,x); toast("下書きを保存しました"); closeDrawer(); }catch(err){ toast(errMsg(err),true); busy(false); }
   };
   $("#fSubmit").onclick=async()=>{
-    const x=collect(); if(!validate(x,true)) return;
+    let x=collect(); if(!validate(x,true)) return;
+    x=recordEdit(x);
     x.state="submitted"; x.submittedAt=Date.now(); x.updatedAt=x.submittedAt;
+    x=withHist(x,{kind: existing&&existing.submittedAt ? "resubmit" : "submit"});
     busy(true); try{ await saveItem(S.uid,x); toast(st==="rejected"?"再申請しました":"申請しました。承認をお待ちください"); closeDrawer(); }catch(err){ toast(errMsg(err),true); busy(false); }
   };
   const del=$("#fDelete"); if(del) del.onclick=async()=>{
-    if(!await confirmBox({title:"この申請を削除しますか？",body:"削除すると元に戻せません。",ok:"削除する",danger:true})) return;
-    busy(true); try{ await deleteItem(S.uid,it.id); toast("削除しました"); closeDrawer(); }catch(err){ toast(errMsg(err),true); busy(false); }
+    const ok = await confirmBox(tracked
+      ? {title:"この申請を削除しますか？",body:"一覧からは消えますが、電子帳簿保存法に対応するため、削除した記録と内容は承認者が確認できる形で残ります。",ok:"削除する",danger:true}
+      : {title:"この下書きを削除しますか？",body:"一度も申請していないため、完全に削除されます。元に戻せません。",ok:"削除する",danger:true});
+    if(!ok) return;
+    busy(true);
+    try{
+      if(tracked) await saveItem(S.uid, withHist({...existing, deleted:true, deletedAt:Date.now(), updatedAt:Date.now()},{kind:"delete"}));
+      else await deleteItem(S.uid,it.id);
+      toast("削除しました"); closeDrawer();
+    }catch(err){ toast(errMsg(err),true); busy(false); }
   };
   setTimeout(()=>{ const d=$("#fAmount"); if(d && !existing) d.focus(); },50);
 }
@@ -687,7 +835,7 @@ function openDetail(uid,id,refresh){
   const it=S.exp[uid]&&S.exp[uid].items&&S.exp[uid].items[id];
   if(!it){ if(refresh) closeDrawer(); return; }
   const rv=S.rev[uid]&&S.rev[uid].items&&S.rev[uid].items[id];
-  const st=statusOf(it,rv);
+  const st=it.deleted ? "deleted" : statusOf(it,rv);
   const prevComment = refresh && $("#rvComment") ? $("#rvComment").value : "";
   const wasFocused = refresh && document.activeElement && document.activeElement.id==="rvComment";
   S.openDetail={uid,id};
@@ -696,14 +844,24 @@ function openDetail(uid,id,refresh){
   const canReview = S.isAdmin && (!isMine || S.settings.allowSelfApprove);
   const changed=changedAfterApproval(it,rv,st);
   const stamp = (st==="approved"||st==="paid") && rv ? `<div class="hanko ${st==="paid"?"paid":""}" aria-hidden="true"><b>${st==="paid"?"精算":"承認"}</b><i>${esc(fmtDate(todayStr(new Date(st==="paid"?(rv.paidAt||rv.at):rv.at))))}</i><span>${esc(nameOf(st==="paid"?(rv.paidBy||rv.by):rv.by).replace(/\s.*$/,"").slice(0,4))}</span></div>` : "";
-  const tl=[];
-  tl.push([fmtTs(it.createdAt),"作成", ""]);
-  if(it.submittedAt) tl.push([fmtTs(it.submittedAt), st==="submitted"&&rv&&rv.status==="rejected"?"再申請":"申請",""]);
-  if(rv && (rv.at||0)>=(it.submittedAt||0)){
-    if(rv.status==="rejected") tl.push([fmtTs(rv.at),"差戻し："+nameOf(rv.by), rv.comment]);
-    else tl.push([fmtTs(rv.at),"承認："+nameOf(rv.by), rv.comment]);
-    if(rv.status==="paid") tl.push([fmtTs(rv.paidAt),"精算済："+nameOf(rv.paidBy||rv.by),""]);
+  /* 履歴：[時刻, 見出し, コメント, 変更内容] */
+  const ev=[[it.createdAt||0,"作成","",null]];
+  const hist=Array.isArray(it.history)?it.history:[];
+  if(hist.length){
+    const HK={submit:"申請",resubmit:"再申請",edit:"内容を訂正",withdraw:"申請を取り下げ",delete:"削除"};
+    hist.forEach(h=>ev.push([h.at||0,(HK[h.kind]||h.kind)+"："+nameOf(h.by),"",h.kind==="edit"?h.changes:null]));
+  } else if(it.submittedAt) ev.push([it.submittedAt, st==="submitted"&&rv&&rv.status==="rejected"?"再申請":"申請","",null]);
+  const rlog=rv&&Array.isArray(rv.log)?rv.log:[];
+  if(rlog.length){
+    const RK={approve:"承認",reject:"差戻し",paid:"精算済",unpaid:"精算済を取消",undo:"承認を取消"};
+    rlog.forEach(l=>ev.push([l.at||0,(RK[l.act]||l.act)+"："+nameOf(l.by),l.comment,null]));
+  } else if(rv && (rv.at||0)>=(it.submittedAt||0)){
+    if(rv.status==="rejected") ev.push([rv.at,"差戻し："+nameOf(rv.by), rv.comment,null]);
+    else ev.push([rv.at,"承認："+nameOf(rv.by), rv.comment,null]);
+    if(rv.status==="paid") ev.push([rv.paidAt,"精算済："+nameOf(rv.paidBy||rv.by),"",null]);
   }
+  ev.sort((a,b)=>a[0]-b[0]);
+  const tl=ev.map(([t,l,c,ch])=>[fmtTs(t),l,c,ch]);
   let actions="";
   if(canReview && st==="submitted"){
     actions=`<div class="review-box"><div class="field"><label for="rvComment">コメント（差戻しの場合は必須）</label><textarea id="rvComment" maxlength="300" placeholder="例：領収書の日付が読めないので撮り直してください"></textarea></div></div>`;
@@ -717,11 +875,13 @@ function openDetail(uid,id,refresh){
   <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="dTitle">
     <div class="drawer-head"><h2 id="dTitle">申請の詳細</h2><div style="display:flex;gap:8px;align-items:center">${pill(st)}<button class="x" data-close aria-label="閉じる">×</button></div></div>
     <div class="drawer-body">
+      ${st==="deleted"?`<div class="banner bad" style="margin:14px 18px 0">この申請は ${esc(fmtTs(it.deletedAt))} に申請者が削除しました。記録として内容を残しています。</div>`:""}
       ${changed?`<div class="banner bad" style="margin:14px 18px 0">承認後に申請者が内容を変更しています。承認時の金額は ${yen(rv.snap&&rv.snap.amount)} です。</div>`:""}
       ${S.isAdmin && isMine && !S.settings.allowSelfApprove && st==="submitted"?`<div class="banner" style="margin:14px 18px 0">自分の申請は承認できません。ほかの承認者に依頼してください。</div>`:""}
       <dl class="dl">${stamp}
         <dt>申請者</dt><dd>${esc(nameOf(uid))}</dd>
         <dt>金額</dt><dd class="amount-big num">${yen(it.amount)}</dd>
+        <dt>消費税率</dt><dd>${esc(TAX[it.taxRate||"10"])}${it.taxRate?"":"<span class='taxline'>（税率未入力のため10%として扱います）</span>"}<span class="taxline" style="display:block">${esc(taxSummary(it))}</span></dd>
         <dt>利用日</dt><dd class="num">${esc(it.date||"—")}</dd>
         <dt>勘定科目</dt><dd>${esc(it.category)}</dd>
         <dt>支払先</dt><dd>${esc(it.payee)||"—"}</dd>
@@ -731,7 +891,7 @@ function openDetail(uid,id,refresh){
         ${it.note?`<dt>メモ</dt><dd>${esc(it.note)}</dd>`:""}
       </dl>
       <div class="receipt">${it.receipt ? ((it.receipt.type||"").startsWith("image/")&&url ? `<a href="${esc(url)}" target="_blank" rel="noopener"><img src="${esc(url)}" alt="領収書"></a>` : `<a class="btn" href="${esc(url||"#")}" target="_blank" rel="noopener">領収書（PDF）を開く</a>`) : `<div class="none">領収書は添付されていません${needsReceipt(it)?`（${yen(S.settings.receiptMin)}以上のため必要）`:""}</div>`}</div>
-      <ul class="timeline" aria-label="履歴">${tl.map(([t,l,c])=>`<li><span class="t num">${esc(t)}</span><span>${esc(l)}${c?`<span class="c">「${esc(c)}」</span>`:""}</span></li>`).join("")}</ul>
+      <ul class="timeline" aria-label="履歴">${tl.map(([t,l,c,ch])=>`<li><span class="t num">${esc(t)}</span><span>${esc(l)}${c?`<span class="c">「${esc(c)}」</span>`:""}${(ch||[]).map(x=>`<span class="ch">${esc(x.f)}：${esc(x.o)} → <b>${esc(x.n)}</b></span>`).join("")}</span></li>`).join("")}</ul>
       ${actions}
     </div>
     ${foot?`<div class="drawer-foot">${foot}</div>`:""}
@@ -740,7 +900,7 @@ function openDetail(uid,id,refresh){
   root.querySelectorAll("[data-close]").forEach(b=>b.onclick=closeDrawer);
   const rc=$("#rvComment"); if(rc){ rc.value=prevComment; if(wasFocused) rc.focus(); }
   const run=async(fn,msg)=>{ root.querySelectorAll(".drawer-foot .btn").forEach(b=>b.disabled=true); try{ await fn(); toast(msg); }catch(err){ toast(errMsg(err),true); root.querySelectorAll(".drawer-foot .btn").forEach(b=>b.disabled=false); } };
-  const snap={amount:it.amount,date:it.date,category:it.category};
+  const snap={amount:it.amount,date:it.date,category:it.category,taxRate:it.taxRate||"10",amount8:Number(it.amount8)||0};
   const on=(id,f)=>{ const el=$("#"+id); if(el) el.onclick=f; };
   on("dApprove",()=>run(()=>saveReview(uid,id,{status:"approved",by:S.uid,at:Date.now(),comment:(rc&&rc.value.trim())||"",snap}),"承認しました"));
   on("dReject",()=>{ const c=rc?rc.value.trim():""; if(!c){ toast("差戻しの理由をコメントに書いてください",true); rc&&rc.focus(); return; } run(()=>saveReview(uid,id,{status:"rejected",by:S.uid,at:Date.now(),comment:c,snap}),"差し戻しました"); });
@@ -748,7 +908,7 @@ function openDetail(uid,id,refresh){
   on("dUnpaid",async()=>{ if(!await confirmBox({title:"精算済を取り消しますか？",body:"「承認済」に戻ります。",ok:"取り消す"})) return; run(()=>saveReview(uid,id,{...rv,status:"approved",paidAt:null,paidBy:null}),"承認済に戻しました"); });
   on("dUndo",async()=>{ if(!await confirmBox({title:"承認を取り消しますか？",body:"「承認待ち」に戻ります。",ok:"取り消す"})) return; run(()=>saveReview(uid,id,{status:"withdrawn",by:S.uid,at:0,comment:"",snap:null}),"承認を取り消しました"); });
   on("dEdit",()=>openForm({uid,id}));
-  on("dWithdraw",async()=>{ if(!await confirmBox({title:"申請を取り下げますか？",body:"下書きに戻り、編集できるようになります。",ok:"取り下げる"})) return; run(()=>saveItem(uid,{...it,state:"draft",updatedAt:Date.now()}),"下書きに戻しました"); });
+  on("dWithdraw",async()=>{ if(!await confirmBox({title:"申請を取り下げますか？",body:"下書きに戻り、編集できるようになります。",ok:"取り下げる"})) return; run(()=>saveItem(uid,withHist({...it,state:"draft",updatedAt:Date.now()},{kind:"withdraw"})),"下書きに戻しました"); });
 }
 
 async function bulkApprove(){
@@ -758,7 +918,7 @@ async function bulkApprove(){
   if(!target.length){ toast("自分の申請は承認できません",true); return; }
   if(!await confirmBox({title:`${target.length}件（${yen(sum(target))}）を承認しますか？`, body: self.length?`自分の申請${self.length}件は除外します。`:"", ok:"承認する"})) return;
   let ok=0, fail=null;
-  for(const r of target){ try{ await saveReview(r.uid,r.id,{status:"approved",by:S.uid,at:Date.now(),comment:"",snap:{amount:r.it.amount,date:r.it.date,category:r.it.category}}); ok++; }catch(e){ fail=e; } }
+  for(const r of target){ try{ await saveReview(r.uid,r.id,{status:"approved",by:S.uid,at:Date.now(),comment:"",snap:{amount:r.it.amount,date:r.it.date,category:r.it.category,taxRate:r.it.taxRate||"10",amount8:Number(r.it.amount8)||0}}); ok++; }catch(e){ fail=e; } }
   S.sel.clear();
   if(fail) toast(`${ok}件を承認しました。一部は保存できませんでした：${errMsg(fail)}`,true); else toast(`${ok}件を承認しました`);
   draw();
@@ -782,11 +942,27 @@ async function exportCsv(){
   const list=rows().filter(r=>(r.st==="approved"||r.st==="paid") && ymOf(r.it.date)===S.month)
     .sort((a,b)=>(a.it.date||"").localeCompare(b.it.date||""));
   if(!list.length){ toast(`${fmtMonth(S.month)}に承認済の申請はありません`,true); return; }
-  const head=["利用日","申請者","勘定科目","支払先","内容・目的","区間","金額（税込）","インボイス登録番号","領収書","状態","承認者","承認日時","精算日時","申請ID"];
-  const lines=[head.map(csvCell).join(",")];
-  list.forEach(r=>lines.push([r.it.date,nameOf(r.uid),r.it.category,r.it.payee,r.it.purpose,r.it.route,r.it.amount,r.it.invoiceNo,r.it.receipt?"あり":"なし",STATUS[r.st].label,nameOf(r.rv&&r.rv.by),fmtTs(r.rv&&r.rv.at),r.st==="paid"?fmtTs(r.rv.paidAt):"",r.id].map(csvCell).join(",")));
+  const lines=[];
+  let filename;
+  if(S.csvFmt==="journal"){
+    /* 仕訳形式：1つの経費＝1伝票。税率が混在する場合は借方を2行に分ける */
+    const credit=S.settings.creditAccount||"未払金";
+    const head=["伝票番号","取引日","借方勘定科目","借方税区分","借方金額","借方税額","貸方勘定科目","貸方補助科目","貸方金額","摘要","取引先","インボイス登録番号","申請ID"];
+    lines.push(head.map(csvCell).join(","));
+    list.forEach((r,i)=>{
+      const t=taxSplit(r.it), no=i+1;
+      const memo=[r.it.purpose, r.it.route].filter(Boolean).join(" ");
+      const parts=[["g10",t.g10,10],["g8",t.g8,8],["gx",t.gx,0]].filter(p=>p[1]>0);
+      parts.forEach(([k,g,rate])=>lines.push([no, r.it.date.replace(/-/g,"/"), r.it.category, TAX_KUBUN[k], g, rate?taxOf(g,rate):0, credit, nameOf(r.uid), g, memo, r.it.payee, r.it.invoiceNo, r.id].map(csvCell).join(",")));
+    });
+    filename=`経費仕訳_${S.month}.csv`;
+  } else {
+    const head=["利用日","申請者","勘定科目","支払先","内容・目的","区間","金額（税込）","10%対象（税込）","消費税10%","8%対象（税込）","消費税8%","対象外","インボイス登録番号","領収書","状態","承認者","承認日時","精算日時","申請ID"];
+    lines.push(head.map(csvCell).join(","));
+    list.forEach(r=>{ const t=taxSplit(r.it); lines.push([r.it.date,nameOf(r.uid),r.it.category,r.it.payee,r.it.purpose,r.it.route,r.it.amount,t.g10,taxOf(t.g10,10),t.g8,taxOf(t.g8,8),t.gx,r.it.invoiceNo,r.it.receipt?"あり":"なし",STATUS[r.st].label,nameOf(r.rv&&r.rv.by),fmtTs(r.rv&&r.rv.at),r.st==="paid"?fmtTs(r.rv.paidAt):"",r.id].map(csvCell).join(",")); });
+    filename=`経費精算_${S.month}.csv`;
+  }
   const text="﻿"+lines.join("\r\n")+"\r\n";
-  const filename=`経費精算_${S.month}.csv`;
   if(S.downloads){
     try{ await S.downloads.save({filename,data:text}); return; }
     catch(e){ if(e&&e.code==="declined") return; }
@@ -812,7 +988,7 @@ function startDemo(reason){
   S.exp={
     u_demo_me:{items:{
       a1:mk("a1",2,"交通費",2860,"JR東日本","B社定例への訪問",{route:"東京 → 横浜（往復）",receipt:null}),
-      a2:mk("a2",5,"会議費",4180,"カフェ・ド・ミナト","採用面談（2名）",{invoiceNo:"T1234567890123"}),
+      a2:mk("a2",5,"会議費",4180,"カフェ・ド・ミナト","採用面談（2名）",{invoiceNo:"T1234567890123",taxRate:"mix",amount8:1080}),
       a3:mk("a3",1,"消耗品費",1980,"文具センター","プリンタ用紙",{state:"draft",submittedAt:null})
     }},
     u_demo_2:{items:{
