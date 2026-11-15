@@ -1,0 +1,118 @@
+rules_version = '2';
+
+// 経費精算アプリのアクセス権ルール
+//   users/{uid}      … 会員。role: pending（承認待ち）/ member（申請者）/ approver（承認者）/ disabled（無効）
+//   meta/owner       … 最初に登録した人（＝最初の承認者）の記録。一度作ると変更できない
+//   meta/backup      … 前回のバックアップ記録
+//   settings/main    … 会社名・勘定科目などの設定
+//   expenses/{id}    … 申請1件＝1ドキュメント。承認の記録は review フィールドに入る
+//   receipts/{id}    … 領収書ファイル（Base64）。作成後は変更・削除できない
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function userPath() { return /databases/$(database)/documents/users/$(request.auth.uid); }
+    function hasUser() { return signedIn() && exists(userPath()); }
+    function myRole() { return get(userPath()).data.role; }
+    function isActive() { return hasUser() && myRole() in ['member', 'approver']; }
+    function isApprover() { return hasUser() && myRole() == 'approver'; }
+    function ownerPath() { return /databases/$(database)/documents/meta/owner; }
+    function settingsPath() { return /databases/$(database)/documents/settings/main; }
+    function selfApproveAllowed() {
+      return exists(settingsPath()) && get(settingsPath()).data.get('allowSelfApprove', false) == true;
+    }
+    function validName(n) { return n is string && n.size() > 0 && n.size() <= 40; }
+
+    // ---- 最初の承認者 ----
+    match /meta/owner {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && !exists(ownerPath())
+        && request.resource.data.keys().hasOnly(['uid', 'at'])
+        && request.resource.data.uid == request.auth.uid
+        && getAfter(userPath()).data.role == 'approver';
+      allow update, delete: if false;
+    }
+
+    // ---- バックアップ記録 ----
+    match /meta/backup {
+      allow read, write: if isApprover();
+    }
+
+    // ---- 会員 ----
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isApprover());
+      // 登録時は「承認待ち」。まだ誰も承認者がいない場合だけ、最初の1人が承認者として登録できる
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['email', 'name', 'role', 'createdAt'])
+        && request.resource.data.email == request.auth.token.email
+        && validName(request.resource.data.name)
+        && (request.resource.data.role == 'pending'
+            || (request.resource.data.role == 'approver'
+                && !exists(ownerPath())
+                && getAfter(ownerPath()).data.uid == request.auth.uid));
+      allow update: if signedIn() && (
+          // 本人は名前だけ変えられる
+          (request.auth.uid == uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name'])
+            && validName(request.resource.data.name))
+          // 承認者は権限を変えられる（自分を承認者から外すことはできない）
+          || (isApprover()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role', 'roleBy', 'roleAt'])
+            && request.resource.data.role in ['pending', 'member', 'approver', 'disabled']
+            && (request.auth.uid != uid || request.resource.data.role == 'approver')));
+      allow delete: if false;
+    }
+
+    // ---- 設定 ----
+    match /settings/main {
+      allow read: if isActive();
+      allow write: if isApprover();
+    }
+
+    // ---- 申請 ----
+    match /expenses/{id} {
+      function isMine() { return resource.data.owner == request.auth.uid; }
+      // 承認済・精算済の申請は、申請者が変更できない
+      function lockedByReview() {
+        return 'review' in resource.data
+          && resource.data.review.status in ['approved', 'paid']
+          && resource.data.review.at >= resource.data.get('submittedAt', 0);
+      }
+      function neverSubmitted() { return resource.data.get('submittedAt', null) == null; }
+
+      allow read: if isApprover() || (isActive() && isMine());
+      allow create: if isActive()
+        && request.resource.data.owner == request.auth.uid
+        && !('review' in request.resource.data)
+        && request.resource.data.amount is number;
+      allow update: if
+        // 申請者本人：承認の記録・所有者は変えられない。削除済・承認済は変更不可。履歴は減らせない
+        (isActive() && isMine()
+          && resource.data.get('deleted', false) != true
+          && !lockedByReview()
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['owner', 'review', 'createdAt'])
+          && request.resource.data.get('history', []).size() >= resource.data.get('history', []).size())
+        // 承認者：承認の記録（review）だけを書き換えられる。申請中のものに限る
+        || (isApprover()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['review'])
+          && resource.data.state == 'submitted'
+          && resource.data.get('deleted', false) != true
+          && (!isMine() || selfApproveAllowed()));
+      // 完全な削除は「一度も申請していない下書き」だけ。申請済みのものは deleted フラグで論理削除する
+      allow delete: if isActive() && isMine() && neverSubmitted();
+    }
+
+    // ---- 領収書（作成後は変更・削除できない） ----
+    match /receipts/{id} {
+      allow read: if isApprover() || (isActive() && resource.data.owner == request.auth.uid);
+      allow create: if isActive()
+        && request.resource.data.owner == request.auth.uid
+        && request.resource.data.keys().hasOnly(['owner', 'type', 'name', 'size', 'data', 'createdAt'])
+        && request.resource.data.data is string
+        && request.resource.data.data.size() < 1000000
+        && request.resource.data.type in ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
+      allow update, delete: if false;
+    }
+  }
+}
