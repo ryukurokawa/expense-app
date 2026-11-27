@@ -1,0 +1,20 @@
+{
+  "name": "aperta-expense",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "emulators": "firebase emulators:start --only auth,firestore --project demo-aperta",
+    "seed": "node scripts/seed.mjs",
+    "test:unit": "node --test test/domain.test.mjs",
+    "test:rules": "firebase emulators:exec --only firestore --project demo-aperta \"node --test test/rules.test.mjs\"",
+    "test": "npm run test:unit && npm run test:rules && npm run test:e2e",
+    "dev": "cp public/firebase-config.emulator.js public/firebase-config.js && node scripts/dev-server.mjs",
+    "test:e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^5.0.0",
+    "@playwright/test": "^1.49.1",
+    "firebase": "^12.0.0",
+    "firebase-tools": "^14.27.0"
+  }
+}

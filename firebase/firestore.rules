@@ -1,118 +1,343 @@
 rules_version = '2';
 
-// 経費精算アプリのアクセス権ルール
-//   users/{uid}      … 会員。role: pending（承認待ち）/ member（申請者）/ approver（承認者）/ disabled（無効）
-//   meta/owner       … 最初に登録した人（＝最初の承認者）の記録。一度作ると変更できない
-//   meta/backup      … 前回のバックアップ記録
-//   settings/main    … 会社名・勘定科目などの設定
-//   expenses/{id}    … 申請1件＝1ドキュメント。承認の記録は review フィールドに入る
-//   receipts/{id}    … 領収書ファイル（Base64）。作成後は変更・削除できない
+// 経費精算アプリ（合同会社Aperta）のアクセス権・入力検証ルール
+// 画面の表示制御とは別に、すべての読み書きをここでサーバー側で検証する。
+//
+//   users/{uid}            会員。role: owner / admin / approver / employee、status: pending / active / disabled
+//   departments/{id}       事業部（管理画面から追加・編集。削除はせず無効化）
+//   settings/main          会社設定（締め日・支払日・カテゴリなど）
+//   claims/{id}            経費・交通費の申請（1申請＝複数明細）。rev で版を管理
+//   audit/{claimId_rev}    監査ログ。申請の変更には必ず同じ書き込みで1件追加する（変更・削除不可）
+//   receipts/{id}          領収書ファイル（Base64）。作成後は変更・削除不可
+//   notifications/{id}     アプリ内通知
+//   announcements/{id}     管理者からのお知らせ
+//   meta/owner             最初に登録したオーナーの記録（一度だけ作成）
+//   meta/backup            前回のバックアップ記録
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    // ---------- 共通 ----------
     function signedIn() { return request.auth != null; }
-    function userPath() { return /databases/$(database)/documents/users/$(request.auth.uid); }
-    function hasUser() { return signedIn() && exists(userPath()); }
-    function myRole() { return get(userPath()).data.role; }
-    function isActive() { return hasUser() && myRole() in ['member', 'approver']; }
-    function isApprover() { return hasUser() && myRole() == 'approver'; }
-    function ownerPath() { return /databases/$(database)/documents/meta/owner; }
-    function settingsPath() { return /databases/$(database)/documents/settings/main; }
-    function selfApproveAllowed() {
-      return exists(settingsPath()) && get(settingsPath()).data.get('allowSelfApprove', false) == true;
+    function uid() { return request.auth.uid; }
+    function userPath(u) { return /databases/$(database)/documents/users/$(u); }
+    function me() { return get(userPath(uid())).data; }
+    function hasMe() { return signedIn() && exists(userPath(uid())); }
+    function isActive() { return hasMe() && me().status == 'active'; }
+    function role() { return me().role; }
+    function isAdmin() { return isActive() && role() in ['owner', 'admin']; }
+    function isOwnerRole() { return isActive() && role() == 'owner'; }
+    function isApproverRole() { return isActive() && role() in ['owner', 'admin', 'approver']; }
+    function settings() {
+      return exists(/databases/$(database)/documents/settings/main)
+        ? get(/databases/$(database)/documents/settings/main).data : {};
     }
-    function validName(n) { return n is string && n.size() > 0 && n.size() <= 40; }
+    function str(v, max) { return v is string && v.size() <= max; }
+    function optStr(v, max) { return v == null || str(v, max); }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function d() { return request.resource.data; }
+    // 会員登録できるメールアドレスのドメイン（設定が空なら制限なし）
+    function domainAllowed() {
+      let ds = settings().get('allowedDomains', []);
+      return ds.size() == 0 || request.auth.token.email.lower().split('@')[1] in ds;
+    }
 
-    // ---- 最初の承認者 ----
+    // ---------- 会員 ----------
     match /meta/owner {
       allow read: if signedIn();
       allow create: if signedIn()
-        && !exists(ownerPath())
-        && request.resource.data.keys().hasOnly(['uid', 'at'])
-        && request.resource.data.uid == request.auth.uid
-        && getAfter(userPath()).data.role == 'approver';
+        && !exists(/databases/$(database)/documents/meta/owner)
+        && d().keys().hasOnly(['uid', 'at'])
+        && d().uid == uid()
+        && getAfter(userPath(uid())).data.role == 'owner';
       allow update, delete: if false;
     }
 
-    // ---- バックアップ記録 ----
-    match /meta/backup {
-      allow read, write: if isApprover();
-    }
-
-    // ---- 会員 ----
-    match /users/{uid} {
-      allow read: if signedIn() && (request.auth.uid == uid || isApprover());
-      // 登録時は「承認待ち」。まだ誰も承認者がいない場合だけ、最初の1人が承認者として登録できる
-      allow create: if signedIn() && request.auth.uid == uid
-        && request.resource.data.keys().hasOnly(['email', 'name', 'role', 'createdAt'])
-        && request.resource.data.email == request.auth.token.email
-        && validName(request.resource.data.name)
-        && (request.resource.data.role == 'pending'
-            || (request.resource.data.role == 'approver'
-                && !exists(ownerPath())
-                && getAfter(ownerPath()).data.uid == request.auth.uid));
-      allow update: if signedIn() && (
-          // 本人は名前だけ変えられる
-          (request.auth.uid == uid
-            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name'])
-            && validName(request.resource.data.name))
-          // 承認者は権限を変えられる（自分を承認者から外すことはできない）
-          || (isApprover()
-            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role', 'roleBy', 'roleAt'])
-            && request.resource.data.role in ['pending', 'member', 'approver', 'disabled']
-            && (request.auth.uid != uid || request.resource.data.role == 'approver')));
+    match /users/{u} {
+      function validProfile(x) {
+        return str(x.name, 40) && x.name.size() > 0
+          && x.role in ['owner', 'admin', 'approver', 'employee']
+          && x.status in ['pending', 'active', 'disabled']
+          && optStr(x.get('departmentId', null), 64)
+          && optStr(x.get('title', null), 40)
+          && optStr(x.get('approverId', null), 128)
+          && x.get('approverId', null) != u
+          && x.get('payoutMethod', 'bank') in ['bank', 'cash']
+          && optStr(x.get('employeeNo', null), 20);
+      }
+      // 一般従業員が読めるのは、本人・オーナー・管理者・承認担当者の会員情報だけ（ほかの従業員のメール等は見えない）
+      allow read: if signedIn() && (uid() == u || isAdmin()
+        || (isActive() && resource.data.role in ['owner', 'admin', 'approver'])
+        || (isApproverRole() && resource.data.get('approverId', null) == uid()));
+      // 会員登録：本人が「承認待ちの一般従業員」として作成。まだオーナーがいなければ最初の1人だけオーナーになれる
+      // メールアドレスの確認が済んでいて、許可されたドメインであること
+      allow create: if signedIn() && uid() == u
+        && request.auth.token.email_verified == true
+        && domainAllowed()
+        && d().keys().hasOnly(['email', 'name', 'role', 'status', 'departmentId', 'title', 'approverId', 'payoutMethod', 'employeeNo', 'createdAt', 'updatedAt'])
+        && d().email == request.auth.token.email
+        && d().createdAt == request.time
+        && validProfile(d())
+        && d().get('approverId', null) == null
+        && ((d().role == 'employee' && d().status == 'pending')
+          || (d().role == 'owner' && d().status == 'active'
+              && !exists(/databases/$(database)/documents/meta/owner)
+              && getAfter(/databases/$(database)/documents/meta/owner).data.uid == uid()));
+      allow update: if validProfile(d()) && d().updatedAt == request.time && (
+          // 本人：氏名と受取方法だけ
+          (uid() == u && changed().hasOnly(['name', 'payoutMethod', 'updatedAt']))
+          // 管理者：権限・所属・承認担当者など。自分の権限・状態は変えられない。オーナーの変更とオーナーへの昇格はオーナーだけ
+          || (isAdmin()
+            && changed().hasOnly(['name', 'role', 'status', 'departmentId', 'title', 'approverId', 'payoutMethod', 'employeeNo', 'updatedAt', 'updatedBy'])
+            && d().updatedBy == uid()
+            && (uid() != u || !changed().hasAny(['role', 'status']))
+            && (isOwnerRole() || (resource.data.role != 'owner' && d().role != 'owner'))));
       allow delete: if false;
     }
 
-    // ---- 設定 ----
+    // ---------- 事業部・設定・お知らせ ----------
+    match /departments/{id} {
+      allow read: if isActive();
+      allow create, update: if isAdmin()
+        && d().keys().hasOnly(['name', 'code', 'active', 'order', 'updatedAt', 'updatedBy'])
+        && str(d().name, 60) && d().name.size() > 0
+        && optStr(d().get('code', null), 20)
+        && d().active is bool && d().order is int
+        && d().updatedAt == request.time && d().updatedBy == uid();
+      allow delete: if false;
+    }
+
     match /settings/main {
       allow read: if isActive();
-      allow write: if isApprover();
+      allow write: if isAdmin()
+        && d().closingDay is int && d().closingDay >= 1 && d().closingDay <= 31
+        && d().payDay is int && d().payDay >= 1 && d().payDay <= 31
+        && d().payMonthOffset in [0, 1, 2]
+        && d().holidayRule in ['before', 'after']
+        && d().receiptMin is int && d().receiptMin >= 0
+        && d().allowSelfApprove is bool
+        && d().longPendingDays is int && d().longPendingDays >= 1
+        && d().categories is list && d().categories.size() <= 100
+        && d().companyHolidays is list && d().companyHolidays.size() <= 200
+        && d().get('allowedDomains', []) is list && d().get('allowedDomains', []).size() <= 20
+        && str(d().company, 60) && str(d().creditAccount, 30);
     }
 
-    // ---- 申請 ----
-    match /expenses/{id} {
-      function isMine() { return resource.data.owner == request.auth.uid; }
-      // 承認済・精算済の申請は、申請者が変更できない
-      function lockedByReview() {
-        return 'review' in resource.data
-          && resource.data.review.status in ['approved', 'paid']
-          && resource.data.review.at >= resource.data.get('submittedAt', 0);
+    match /announcements/{id} {
+      allow read: if isActive();
+      allow create, update: if isAdmin()
+        && d().keys().hasOnly(['title', 'body', 'level', 'active', 'createdAt', 'createdBy', 'createdByName'])
+        && str(d().title, 100) && d().title.size() > 0 && str(d().body, 2000)
+        && d().level in ['info', 'important'] && d().active is bool
+        && d().createdBy == uid();
+      allow delete: if isAdmin();
+    }
+
+    match /meta/backup {
+      allow read, write: if isAdmin();
+    }
+
+    // ---------- 申請 ----------
+    match /claims/{id} {
+      function auditPath(rev) { return /databases/$(database)/documents/audit/$(id + '_' + string(rev)); }
+      // 明細の検証（ルールにはループがないため 15 件分を展開。合計金額はサーバー側で再計算して一致を確認）
+      // 三項演算子は使われない側を評価しないため、存在しない明細の分は計算されない（1リクエスト1000式の上限対策）。
+      // 各明細が0以上の整数で、合計が1,000万円以下なら、各明細も1,000万円以下になる
+      function linesOk(ls, n) {
+        return n >= 1 && n <= 15
+          && (n > 0 ? (ls[0].amount is int && ls[0].amount >= 0) : true)
+          && (n > 1 ? (ls[1].amount is int && ls[1].amount >= 0) : true)
+          && (n > 2 ? (ls[2].amount is int && ls[2].amount >= 0) : true)
+          && (n > 3 ? (ls[3].amount is int && ls[3].amount >= 0) : true)
+          && (n > 4 ? (ls[4].amount is int && ls[4].amount >= 0) : true)
+          && (n > 5 ? (ls[5].amount is int && ls[5].amount >= 0) : true)
+          && (n > 6 ? (ls[6].amount is int && ls[6].amount >= 0) : true)
+          && (n > 7 ? (ls[7].amount is int && ls[7].amount >= 0) : true)
+          && (n > 8 ? (ls[8].amount is int && ls[8].amount >= 0) : true)
+          && (n > 9 ? (ls[9].amount is int && ls[9].amount >= 0) : true)
+          && (n > 10 ? (ls[10].amount is int && ls[10].amount >= 0) : true)
+          && (n > 11 ? (ls[11].amount is int && ls[11].amount >= 0) : true)
+          && (n > 12 ? (ls[12].amount is int && ls[12].amount >= 0) : true)
+          && (n > 13 ? (ls[13].amount is int && ls[13].amount >= 0) : true)
+          && (n > 14 ? (ls[14].amount is int && ls[14].amount >= 0) : true);
       }
-      function neverSubmitted() { return resource.data.get('submittedAt', null) == null; }
+      function linesSum(ls, n) {
+        return (n > 0 ? ls[0].amount : 0)
+          + (n > 1 ? ls[1].amount : 0)
+          + (n > 2 ? ls[2].amount : 0)
+          + (n > 3 ? ls[3].amount : 0)
+          + (n > 4 ? ls[4].amount : 0)
+          + (n > 5 ? ls[5].amount : 0)
+          + (n > 6 ? ls[6].amount : 0)
+          + (n > 7 ? ls[7].amount : 0)
+          + (n > 8 ? ls[8].amount : 0)
+          + (n > 9 ? ls[9].amount : 0)
+          + (n > 10 ? ls[10].amount : 0)
+          + (n > 11 ? ls[11].amount : 0)
+          + (n > 12 ? ls[12].amount : 0)
+          + (n > 13 ? ls[13].amount : 0)
+          + (n > 14 ? ls[14].amount : 0);
+      }
+      function contentOk(x) {
+        return x.lines is list && x.kind in ['expense', 'transport']
+          && (x.kind == 'expense' || x.transportType in ['business', 'commute'])
+          && linesOk(x.lines, x.lines.size())
+          && x.total is int && x.total == linesSum(x.lines, x.lines.size()) && x.total <= 10000000
+          && x.lineCount == x.lines.size()
+          && optStr(x.get('title', null), 100)
+          && optStr(x.get('note', null), 1000)
+          && optStr(x.get('desiredPayDate', null), 10)
+          && str(x.ownerName, 40)
+          && (x.get('departmentId', null) == null
+              || exists(/databases/$(database)/documents/departments/$(x.departmentId)));
+      }
+      // すべての変更：版（rev）を1つ進め、同じ書き込みで監査ログを追加し、時刻はサーバー時刻
+      function versioned() {
+        return d().rev == resource.data.rev + 1
+          && d().updatedAt == request.time
+          && d().updatedBy == uid()
+          && existsAfter(auditPath(d().rev));
+      }
+      function untouched(keys) { return !changed().hasAny(keys); }
+      // 申請時の承認担当者は、会員情報に登録された担当者（本人が選ぶことはできない）
+      function approverOk() {
+        return d().approverId == get(userPath(resource == null ? uid() : resource.data.owner)).data.get('approverId', null);
+      }
+      function submitOk() {
+        return d().submittedAt == request.time && d().total > 0 && d().departmentId != null && approverOk();
+      }
+      function canDecide() {
+        return (isAdmin() || (isApproverRole() && resource.data.approverId == uid()))
+          && (resource.data.owner != uid() || settings().get('allowSelfApprove', false) == true);
+      }
+      function next(from, to) { return resource.data.status in from && d().status == to; }
+      function onlyChanged(keys) { return changed().hasOnly(keys.concat(['status', 'rev', 'updatedAt', 'updatedBy'])); }
 
-      allow read: if isApprover() || (isActive() && isMine());
+      allow read: if isActive() && (
+        resource.data.owner == uid() || isAdmin()
+        || (isApproverRole() && resource.data.approverId == uid()));
+
       allow create: if isActive()
-        && request.resource.data.owner == request.auth.uid
-        && !('review' in request.resource.data)
-        && request.resource.data.amount is number;
-      allow update: if
-        // 申請者本人：承認の記録・所有者は変えられない。削除済・承認済は変更不可。履歴は減らせない
-        (isActive() && isMine()
-          && resource.data.get('deleted', false) != true
-          && !lockedByReview()
-          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['owner', 'review', 'createdAt'])
-          && request.resource.data.get('history', []).size() >= resource.data.get('history', []).size())
-        // 承認者：承認の記録（review）だけを書き換えられる。申請中のものに限る
-        || (isApprover()
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['review'])
-          && resource.data.state == 'submitted'
-          && resource.data.get('deleted', false) != true
-          && (!isMine() || selfApproveAllowed()));
-      // 完全な削除は「一度も申請していない下書き」だけ。申請済みのものは deleted フラグで論理削除する
-      allow delete: if isActive() && isMine() && neverSubmitted();
+        && d().owner == uid()
+        && d().schema == 2 && str(d().no, 20)
+        && d().keys().hasOnly(['schema', 'no', 'owner', 'ownerName', 'kind', 'transportType', 'departmentId', 'title', 'lines', 'total', 'lineCount', 'firstDate', 'lastDate', 'desiredPayDate', 'note', 'status', 'approverId', 'submittedAt', 'rev', 'createdAt', 'updatedAt', 'updatedBy'])
+        && contentOk(request.resource.data)
+        && d().rev == 1 && d().createdAt == request.time && d().updatedAt == request.time && d().updatedBy == uid()
+        && existsAfter(auditPath(1))
+        && ((d().status == 'draft' && d().get('submittedAt', null) == null)
+            || (d().status == 'submitted' && submitOk()));
+
+      // resource が無い（新規作成）ときは、ここで評価を打ち切る
+      allow update: if resource != null && isActive() && versioned() && (
+        // 申請者：下書き・差し戻し・取り下げの申請を編集／申請する
+        (resource.data.owner == uid()
+          && resource.data.status in ['draft', 'returned', 'withdrawn']
+          && changed().hasOnly(['kind', 'transportType', 'departmentId', 'title', 'lines', 'total', 'lineCount', 'firstDate', 'lastDate', 'desiredPayDate', 'note', 'ownerName', 'status', 'approverId', 'submittedAt', 'rev', 'updatedAt', 'updatedBy'])
+          && contentOk(request.resource.data)
+          && ((d().status == resource.data.status && untouched(['submittedAt', 'approverId']))
+              || (d().status == 'submitted' && submitOk())))
+        // 申請者：承認待ちの申請を取り下げる
+        || (resource.data.owner == uid() && next(['submitted'], 'withdrawn') && onlyChanged([]))
+        // 承認担当者：承認・差し戻し・却下（差し戻しと却下は理由が必須）
+        || (canDecide() && resource.data.status == 'submitted'
+          && onlyChanged(['decidedAt', 'decidedBy', 'decisionComment', 'approvedAt', 'approvedBy'])
+          && d().decidedAt == request.time && d().decidedBy == uid()
+          && str(d().get('decisionComment', ''), 1000)
+          && ((d().status == 'approved' && d().approvedAt == request.time && d().approvedBy == uid())
+              || (d().status in ['returned', 'rejected'] && d().decisionComment.size() > 0 && untouched(['approvedAt', 'approvedBy']))))
+        // 管理者：承認の取り消し（支払予定前のみ）
+        || (isAdmin() && next(['approved'], 'submitted')
+          && onlyChanged(['approvedAt', 'approvedBy', 'decidedAt', 'decidedBy', 'decisionComment'])
+          && d().approvedAt == null)
+        // 管理者：支払予定日と支払方法の設定・変更（承認済み → 支払予定）
+        || (isAdmin() && resource.data.status in ['approved', 'scheduled'] && d().status == 'scheduled'
+          && onlyChanged(['scheduledPayDate', 'payMethod', 'scheduledAt', 'scheduledBy', 'adhoc'])
+          && str(d().scheduledPayDate, 10) && d().scheduledPayDate.size() == 10
+          && d().payMethod in ['bank', 'cash']
+          && d().scheduledAt == request.time && d().scheduledBy == uid()
+          && d().get('adhoc', false) is bool)
+        // 管理者：支払予定の解除
+        || (isAdmin() && next(['scheduled'], 'approved')
+          && onlyChanged(['scheduledPayDate', 'payMethod', 'scheduledAt', 'scheduledBy', 'adhoc'])
+          && d().scheduledPayDate == null)
+        // 管理者：精算完了（支払予定からのみ＝二重精算の防止）
+        || (isAdmin() && next(['scheduled'], 'paid')
+          && onlyChanged(['paidAt', 'paidBy', 'payRef'])
+          && d().paidAt == request.time && d().paidBy == uid()
+          && optStr(d().get('payRef', null), 100))
+        // 管理者：精算完了の取り消し（誤操作の訂正。監査ログに残る）
+        || (isAdmin() && next(['paid'], 'scheduled')
+          && onlyChanged(['paidAt', 'paidBy', 'payRef'])
+          && d().paidAt == null)
+      );
+
+      // 申請へのコメント（申請者・担当承認者・管理者の間のやり取り）。追記のみ
+      match /comments/{cid} {
+        function parent() { return get(/databases/$(database)/documents/claims/$(id)).data; }
+        function canSee() { return isActive() && (parent().owner == uid() || isAdmin() || (isApproverRole() && parent().get('approverId', null) == uid())); }
+        allow read: if canSee();
+        allow create: if canSee()
+          && d().keys().hasOnly(['author', 'authorName', 'body', 'at'])
+          && d().author == uid() && d().at == request.time
+          && str(d().body, 1000) && d().body.size() > 0 && str(d().authorName, 40);
+        allow update, delete: if false;
+      }
+
+      // 完全な削除は「一度も申請していない下書き」だけ。申請したものは取り下げとして記録に残す
+      allow delete: if isActive() && resource.data.owner == uid()
+        && resource.data.status == 'draft' && resource.data.get('submittedAt', null) == null;
     }
 
-    // ---- 領収書（作成後は変更・削除できない） ----
-    match /receipts/{id} {
-      allow read: if isApprover() || (isActive() && resource.data.owner == request.auth.uid);
+    // ---------- 監査ログ（追記のみ） ----------
+    match /audit/{aid} {
+      function claimAfter() { return getAfter(/databases/$(database)/documents/claims/$(d().claimId)).data; }
+      allow read: if isActive() && (isAdmin()
+        || resource.data.owner == uid()
+        || (isApproverRole() && resource.data.approverId == uid()));
       allow create: if isActive()
-        && request.resource.data.owner == request.auth.uid
-        && request.resource.data.keys().hasOnly(['owner', 'type', 'name', 'size', 'data', 'createdAt'])
-        && request.resource.data.data is string
-        && request.resource.data.data.size() < 1000000
-        && request.resource.data.type in ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
+        && d().keys().hasOnly(['claimId', 'rev', 'owner', 'approverId', 'actor', 'actorName', 'action', 'from', 'to', 'comment', 'changes', 'amount', 'at'])
+        && d().actor == uid() && d().at == request.time
+        && str(d().action, 30) && optStr(d().get('comment', null), 1000)
+        && (
+          // 申請に対する操作：申請の新しい版と一致すること
+          (d().claimId is string
+            && aid == d().claimId + '_' + string(d().rev)
+            && claimAfter().rev == d().rev
+            && claimAfter().updatedBy == uid()
+            && claimAfter().owner == d().owner
+            && claimAfter().get('approverId', null) == d().get('approverId', null)
+            && claimAfter().status == d().to)
+          // 会員・設定・事業部などの管理操作
+          || (d().claimId == null && d().owner == null && isAdmin()));
       allow update, delete: if false;
+    }
+
+    // ---------- 領収書（作成後は変更・削除不可） ----------
+    match /receipts/{id} {
+      allow read: if isActive() && (resource.data.owner == uid() || isAdmin()
+        || (isApproverRole()
+            && get(/databases/$(database)/documents/claims/$(resource.data.claimId)).data.get('approverId', null) == uid()));
+      allow create: if isActive()
+        && d().keys().hasOnly(['owner', 'claimId', 'type', 'name', 'size', 'sha256', 'data', 'createdAt'])
+        && d().owner == uid()
+        && str(d().claimId, 64)
+        && d().type in ['image/jpeg', 'image/png', 'image/webp', 'application/pdf']
+        && d().size is int && d().size > 0 && d().size <= 750000
+        && d().data is string && d().data.size() <= 1000000
+        && str(d().name, 120) && str(d().sha256, 64)
+        && d().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // ---------- 通知 ----------
+    match /notifications/{id} {
+      allow read: if signedIn() && resource.data.to == uid();
+      allow create: if isActive()
+        && d().keys().hasOnly(['to', 'from', 'fromName', 'type', 'claimId', 'title', 'body', 'read', 'createdAt'])
+        && d().from == uid() && d().read == false && d().createdAt == request.time
+        && str(d().to, 128) && str(d().type, 30) && str(d().title, 120) && optStr(d().get('body', null), 500)
+        && exists(userPath(d().to));
+      allow update: if signedIn() && resource.data.to == uid() && changed().hasOnly(['read', 'readAt']) && d().read is bool;
+      allow delete: if signedIn() && resource.data.to == uid();
     }
   }
 }
