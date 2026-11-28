@@ -1,5 +1,5 @@
 /* 経費申請・交通費申請のフォーム（複数明細・領収書の撮影・下書き保存） */
-import { S, saveClaim, uploadReceipt, receiptUrl, newClaimId, errMsg, today } from "../store.js";
+import { S, saveClaim, uploadReceipt, receiptUrl, newClaimId, loadComments, errMsg, today } from "../store.js";
 import * as D from "../domain.js";
 import { esc, icon, options, toast, confirmDialog, openViewer, stateBox, loadingBox, fmtDate, $, $$ } from "./kit.js";
 import { allClaims, go } from "./common.js";
@@ -18,7 +18,8 @@ function init(p) {
     const c = S.claims.get(p.id);
     if (!c) return false;
     if (c.owner !== S.uid || !D.editableByOwner(c.status)) { F = { key, blocked: c }; return true; }
-    F = { key, prev: c, draft: JSON.parse(JSON.stringify({ id: c.id, kind: c.kind, transportType: c.transportType || "business", departmentId: c.departmentId || "", title: c.title || "", desiredPayDate: c.desiredPayDate || "", note: c.note || "", lines: c.lines || [] })), errors: { lines: [] }, uploading: new Set(), dirty: false };
+    loadComments(c.id).then(list => { if (F && F.key === key) { F.comments = list; if (list.length) redraw(); } }).catch(() => { });
+    F = { key, prev: c, comments: [], draft: JSON.parse(JSON.stringify({ id: c.id, kind: c.kind, transportType: c.transportType || "business", departmentId: c.departmentId || "", title: c.title || "", desiredPayDate: c.desiredPayDate || "", note: c.note || "", lines: c.lines || [] })), errors: { lines: [] }, uploading: new Set(), dirty: false };
   } else {
     const kind = p.kind === "transport" ? "transport" : "expense";
     F = { key, prev: null, draft: { id: newClaimId(), kind, transportType: "business", departmentId: S.me?.departmentId || "", title: "", desiredPayDate: "", note: "", lines: [blankLine(kind)] }, errors: { lines: [] }, uploading: new Set(), dirty: false };
@@ -53,6 +54,7 @@ function formHtml() {
     <p>${tr ? "電車・バスなどの区間ごとに入力します。同じ区間を複数日まとめて申請できます。" : "1回の申請に最大" + D.MAX_LINES + "件の明細をまとめられます。領収書はカメラで撮影して添付できます。"}</p></div>
     ${!F.prev ? `<div class="seg" role="group" aria-label="申請の種類"><button aria-pressed="${!tr}" data-kind="expense">${icon("receipt", "sm")}経費</button><button aria-pressed="${tr}" data-kind="transport">${icon("train", "sm")}交通費</button></div>` : ""}</div>
   ${prevSt === "returned" && F.prev.decisionComment ? `<div class="alert warn">${icon("undo")}<div class="grow"><b>差し戻し理由</b><div style="white-space:pre-wrap">${esc(F.prev.decisionComment)}</div></div></div>` : ""}
+  ${claimComments()}
   ${e.form ? `<div class="alert danger" role="alert">${icon("alertCircle")}<div class="grow">${esc(e.form)}</div></div>` : ""}
   <div class="alert info">${icon("calendarClock")}<div class="grow">${fmtDate(cyc.closing, { wd: true })}締め分は <b>${fmtDate(cyc.payDate, { wd: true })}</b> に精算予定です（締め日まであと${cyc.daysToClosing}日）。</div></div>
   <section class="card"><div class="card-head"><h3>申請の情報</h3></div><div class="card-body form">
@@ -81,10 +83,22 @@ function lineHead(l, i, label) {
     <button class="icon-btn" data-dup="${i}" aria-label="明細${i + 1}を複製" title="複製">${icon("copy", "sm")}</button>
     ${F.draft.lines.length > 1 ? `<button class="icon-btn" data-del="${i}" aria-label="明細${i + 1}を削除" title="削除">${icon("trash", "sm")}</button>` : ""}</div>`;
 }
+/* 申請全体へのコメント（編集時） */
+function claimComments() {
+  const list = (F.comments || []).filter(x => !x.lineId);
+  if (!list.length) return "";
+  return `<div class="alert info">${icon("message")}<div class="grow"><b>申請へのコメント</b>${list.slice(-3).map(x => `<div style="margin-top:4px"><b>${esc(x.authorName)}</b>：${esc(x.body)}</div>`).join("")}</div></div>`;
+}
+/* 明細へのコメント（編集時、その明細の上に表示） */
+function lineComments(l) {
+  const list = (F.comments || []).filter(x => x.lineId && x.lineId === l.id);
+  if (!list.length) return "";
+  return `<div class="alert warn">${icon("message")}<div class="grow">${list.map(x => `<div><b>${esc(x.authorName)}</b>：${esc(x.body)}</div>`).join("")}</div></div>`;
+}
 function expenseLine(l, i) {
   const cats = S.settings.categories.map(c => c.name); if (l.category && !cats.includes(l.category)) cats.push(l.category);
   const needRc = D.needsReceipt(l, "expense", S.settings);
-  return `<section class="line${Object.keys(F.errors.lines[i] || {}).length ? " has-error" : ""}" data-line="${i}">${lineHead(l, i, "明細")}<div class="line-body">
+  return `<section class="line${Object.keys(F.errors.lines[i] || {}).length ? " has-error" : ""}" data-line="${i}">${lineHead(l, i, "明細")}<div class="line-body">${lineComments(l)}
     <div class="row r3">
       ${fld(i, "date", "利用日", inp(i, "date", l.date, `type="date" max="${today()}"`), { req: true })}
       ${fld(i, "category", "経費カテゴリ", `<select id="l${i}-category" data-l="${i}" data-k="category">${options(cats, l.category, { empty: "選択してください" })}</select>`, { req: true })}
@@ -108,7 +122,7 @@ function expenseLine(l, i) {
 function transportLine(l, i) {
   const dates = l.dates?.length ? l.dates : [l.date];
   const needRc = D.needsReceipt(l, "transport", S.settings);
-  return `<section class="line${Object.keys(F.errors.lines[i] || {}).length ? " has-error" : ""}" data-line="${i}">${lineHead(l, i, "区間")}<div class="line-body">
+  return `<section class="line${Object.keys(F.errors.lines[i] || {}).length ? " has-error" : ""}" data-line="${i}">${lineHead(l, i, "区間")}<div class="line-body">${lineComments(l)}
     <div class="field${le(i, "date") ? " invalid" : ""}"><span class="label">利用日<span class="req">必須</span></span>
       <div class="dates">${dates.map(d => `<span class="tag">${fmtDate(d, { wd: true })}${dates.length > 1 ? `<button data-rmdate="${i}|${d}" aria-label="${d}を外す">${icon("x", "sm")}</button>` : ""}</span>`).join("")}</div>
       <div class="inline"><input type="date" id="l${i}-adddate" max="${today()}" style="width:auto" aria-label="追加する利用日"><button class="btn sm" data-adddate="${i}">${icon("plus", "sm")}日付を追加</button></div>

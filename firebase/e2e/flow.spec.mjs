@@ -64,16 +64,27 @@ test.describe.serial("経費精算の一連の流れ", () => {
     await expect(page.locator("#pageTitle")).toHaveText("ホーム");
   });
 
-  test("コメント：申請者が書き込み、承認担当者が読める", async ({ page }) => {
+  test("コメント：明細を指定して書き込み、承認担当者の一覧に件数と新着が出る", async ({ page }) => {
     await login(page, "tanaka@aperta.test");
     await page.goto(claimUrl);
+    await page.locator("#cmtLine").selectOption({ index: 2 }); // 明細2
     await page.locator("#cmt").fill(`補足 ${stamp}`);
     await page.locator("#cmtSend").click();
     await expect(page.locator("#commentBox")).toContainText(`補足 ${stamp}`);
+    await expect(page.locator("#commentBox")).toContainText("明細2");
+    await page.locator("#cmt").fill("全体への補足");
+    await page.locator("#cmtSend").click();
+    await expect(page.locator("#commentBox")).toContainText("全体への補足");
     await logout(page);
     await login(page, "it.manager@aperta.test");
+    await page.goto("/#/approvals");
+    const row = page.locator("tr", { hasText: `打ち合わせ ${stamp}` });
+    await expect(row).toContainText("2 新着");
     await page.goto(claimUrl);
     await expect(page.locator("#commentBox")).toContainText(`補足 ${stamp}`);
+    await expect(page.locator("[data-lc]").nth(1)).toContainText("1");
+    await page.goto("/#/approvals");
+    await expect(page.locator("tr", { hasText: `打ち合わせ ${stamp}` })).not.toContainText("新着");
     await page.goto("/#/notifications");
     await expect(page.locator("#view")).toContainText("コメントしました");
   });

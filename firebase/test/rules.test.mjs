@@ -270,15 +270,34 @@ test("一般従業員はほかの従業員の会員情報を読めない（管�
   await assertFails(getDocs(collection(db("emp"), "users")));
   await assertSucceeds(getDocs(query(collection(db("emp"), "users"), where("role", "in", ["owner", "admin", "approver"]))));
 });
-test("コメント：関係者だけが読み書きでき、変更・削除できない", async () => {
+/* コメントは申請の件数更新と同じバッチで書く */
+async function writeComment(u, claimId, n, extra = {}, { bump = true, id } = {}) {
+  const fs = db(u);
+  const b = writeBatch(fs);
+  b.set(doc(fs, "claims", claimId, "comments", id || `c${n}`), { author: u, authorName: users[u]?.name || "x", body: "領収書を追加しました", at: TS(), ...extra });
+  if (bump) b.update(doc(fs, "claims", claimId), { commentCount: n, lastCommentAt: TS(), lastCommentBy: u });
+  return b.commit();
+}
+test("コメント：関係者だけが読み書きでき、件数と一緒にしか追加できない", async () => {
   await seedClaim("cm1", base("emp", "submitted"));
-  const c = { author: "emp", authorName: "社員A", body: "領収書を追加しました", at: TS() };
-  await assertSucceeds(setDoc(doc(db("emp"), "claims/cm1/comments", "x1"), c));
-  await assertFails(setDoc(doc(db("emp"), "claims/cm1/comments", "x2"), { ...c, author: "apv" }));
-  await assertFails(setDoc(doc(db("emp2"), "claims/cm1/comments", "x3"), { ...c, author: "emp2" }));
-  await assertSucceeds(setDoc(doc(db("apv"), "claims/cm1/comments", "x4"), { ...c, author: "apv", authorName: "承認者" }));
+  await assertSucceeds(writeComment("emp", "cm1", 1));
+  await assertFails(writeComment("emp", "cm1", 2, {}, { bump: false }), "件数を進めずに追加できない");
+  await assertFails(writeComment("emp", "cm1", 3), "件数を飛ばせない");
+  await assertFails(writeComment("emp", "cm1", 2, { author: "apv" }), "なりすまし不可");
+  await assertFails(writeComment("emp2", "cm1", 2), "関係のない従業員は不可");
+  await assertSucceeds(writeComment("apv", "cm1", 2, { lineId: "l1", lineLabel: "明細1" }));
+  await assertFails(writeComment("apv", "cm1", 3, {}, { id: "zzz" }), "決められた ID 以外は不可");
   await assertSucceeds(getDocs(collection(db("apv"), "claims/cm1/comments")));
   await assertFails(getDocs(collection(db("emp2"), "claims/cm1/comments")));
-  await assertFails(updateDoc(doc(db("emp"), "claims/cm1/comments", "x1"), { body: "改ざん" }));
-  await assertFails(deleteDoc(doc(db("adm"), "claims/cm1/comments", "x1")));
+  await assertFails(updateDoc(doc(db("emp"), "claims/cm1/comments", "c1"), { body: "改ざん" }));
+  await assertFails(deleteDoc(doc(db("adm"), "claims/cm1/comments", "c1")));
+  await assertFails(updateDoc(doc(db("emp"), "claims", "cm1"), { commentCount: 10, lastCommentAt: TS(), lastCommentBy: "emp" }), "件数だけの改ざん不可");
+});
+test("コメントの件数更新では、承認済みの申請の内容は変えられない", async () => {
+  await seedClaim("cm2", base("emp", "approved"));
+  await assertSucceeds(writeComment("emp", "cm2", 1));
+  const fs = db("emp"); const b = writeBatch(fs);
+  b.set(doc(fs, "claims", "cm2", "comments", "c2"), { author: "emp", authorName: "x", body: "y", at: TS() });
+  b.update(doc(fs, "claims", "cm2"), { commentCount: 2, lastCommentAt: TS(), lastCommentBy: "emp", total: 1 });
+  await assertFails(b.commit());
 });

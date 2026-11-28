@@ -227,7 +227,15 @@ service cloud.firestore {
             || (d().status == 'submitted' && submitOk()));
 
       // resource が無い（新規作成）ときは、ここで評価を打ち切る
-      allow update: if resource != null && isActive() && versioned() && (
+      // コメントの追加：件数（commentCount）を1つ進め、同じ書き込みで comments/c{件数} を作ること
+      function commentBump() {
+        return changed().hasOnly(['commentCount', 'lastCommentAt', 'lastCommentBy'])
+          && d().commentCount == resource.data.get('commentCount', 0) + 1
+          && d().lastCommentAt == request.time && d().lastCommentBy == uid()
+          && (resource.data.owner == uid() || isAdmin() || (isApproverRole() && resource.data.get('approverId', null) == uid()))
+          && existsAfter(/databases/$(database)/documents/claims/$(id)/comments/$('c' + string(d().commentCount)));
+      }
+      allow update: if resource != null && isActive() && (commentBump() || versioned() && (
         // 申請者：下書き・差し戻し・取り下げの申請を編集／申請する
         (resource.data.owner == uid()
           && resource.data.status in ['draft', 'returned', 'withdrawn']
@@ -268,15 +276,19 @@ service cloud.firestore {
         || (isAdmin() && next(['paid'], 'scheduled')
           && onlyChanged(['paidAt', 'paidBy', 'payRef'])
           && d().paidAt == null)
-      );
+      ));
 
       // 申請へのコメント（申請者・担当承認者・管理者の間のやり取り）。追記のみ
       match /comments/{cid} {
         function parent() { return get(/databases/$(database)/documents/claims/$(id)).data; }
         function canSee() { return isActive() && (parent().owner == uid() || isAdmin() || (isApproverRole() && parent().get('approverId', null) == uid())); }
         allow read: if canSee();
+        function claimAfter() { return getAfter(/databases/$(database)/documents/claims/$(id)).data; }
         allow create: if canSee()
-          && d().keys().hasOnly(['author', 'authorName', 'body', 'at'])
+          && d().keys().hasOnly(['author', 'authorName', 'body', 'at', 'lineId', 'lineLabel'])
+          && cid == 'c' + string(claimAfter().get('commentCount', 0))
+          && claimAfter().get('lastCommentBy', null) == uid()
+          && optStr(d().get('lineId', null), 64) && optStr(d().get('lineLabel', null), 80)
           && d().author == uid() && d().at == request.time
           && str(d().body, 1000) && d().body.size() > 0 && str(d().authorName, 40);
         allow update, delete: if false;

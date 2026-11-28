@@ -1,11 +1,14 @@
 /* 申請の詳細：内容・領収書・進捗・処理履歴と、権限に応じた操作 */
-import { S, userName, deptName, actor, transition, deleteDraft, loadAudit, loadComments, addComment, receiptUrl, errMsg, isAdmin, today } from "../store.js";
+import { S, userName, deptName, actor, transition, deleteDraft, loadAudit, loadComments, addComment, markCommentsSeen, receiptUrl, errMsg, isAdmin, today } from "../store.js";
 import * as D from "../domain.js";
 import { esc, icon, money, fmtDate, fmtDateLong, fmtTs, toMs, statusBadge, stateBox, loadingBox, toast, dialog, confirmDialog, openViewer, options, $, $$, refresh } from "./kit.js";
 import { allClaims, claimTitle, kindLabel, periodLabel, expectedPayDate, submittedDate, go } from "./common.js";
 
 let auditCache = { id: null, rev: -1, list: null, error: null };
-let commentCache = { id: null, list: null };
+let commentCache = { id: null, count: -1, list: null };
+/* 明細の呼び名（コメントの対象表示用） */
+export const lineLabel = (c, l, i) => `明細${i + 1}（${c.kind === "transport" ? `${l.from || ""}→${l.to || ""}` : (l.category || l.payee || "")} ${D.yen(l.amount)}）`;
+const lineCommentCount = (list, lid) => (list || []).filter(x => x.lineId === lid).length;
 const FROM = { claims: ["経費申請管理", "#/claims"], transport: ["交通費管理", "#/transport"], approvals: ["承認待ち", "#/approvals"], payments: ["支払・精算管理", "#/payments"], dashboard: ["ダッシュボード", "#/dashboard"], history: ["申請履歴", "#/history"], schedule: ["精算予定", "#/schedule"], home: ["ホーム", "#/home"], notifications: ["通知", "#/notifications"] };
 
 export const claimDetail = {
@@ -39,15 +42,15 @@ export const claimDetail = {
 
     const lines = c.lines || [];
     const linesHtml = c.kind === "transport"
-      ? `<div class="table-wrap"><table class="tbl"><thead><tr><th>利用日</th><th>区間</th><th>交通機関</th><th class="r">片道運賃</th><th>回数</th><th>利用目的</th><th>領収書</th><th class="r">金額</th></tr></thead><tbody>
+      ? `<div class="table-wrap"><table class="tbl"><thead><tr><th>利用日</th><th>区間</th><th>交通機関</th><th class="r">片道運賃</th><th>回数</th><th>利用目的</th><th>領収書</th><th>コメント</th><th class="r">金額</th></tr></thead><tbody>
         ${lines.map((l, i) => `<tr><td class="num small">${(l.dates?.length ? l.dates : [l.date]).map(d => fmtDate(d)).join("<br>")}</td><td>${esc(l.from)} → ${esc(l.to)}</td><td>${esc(D.TRANSIT_MODES[l.mode] || "")}</td>
-          <td class="r amt">${D.yen(l.fare)}</td><td class="small">${esc(D.TRIP[l.trip] || "")}×${l.dates?.length || 1}日</td><td>${esc(l.purpose)}</td><td>${rcCell(l, i)}</td><td class="r">${money(l.amount)}</td></tr>`).join("")}
-        </tbody><tfoot><tr><td colspan="7">合計（${lines.length}明細）</td><td class="r amt">${D.yen(c.total)}</td></tr></tfoot></table></div>`
-      : `<div class="table-wrap"><table class="tbl"><thead><tr><th>利用日</th><th>カテゴリ</th><th>支払先</th><th>利用目的</th><th>支払方法</th><th>税率</th><th>領収書</th><th class="r">金額</th></tr></thead><tbody>
+          <td class="r amt">${D.yen(l.fare)}</td><td class="small">${esc(D.TRIP[l.trip] || "")}×${l.dates?.length || 1}日</td><td>${esc(l.purpose)}</td><td>${rcCell(l, i)}</td><td>${lcCell(c, l, i)}</td><td class="r">${money(l.amount)}</td></tr>`).join("")}
+        </tbody><tfoot><tr><td colspan="8">合計（${lines.length}明細）</td><td class="r amt">${D.yen(c.total)}</td></tr></tfoot></table></div>`
+      : `<div class="table-wrap"><table class="tbl"><thead><tr><th>利用日</th><th>カテゴリ</th><th>支払先</th><th>利用目的</th><th>支払方法</th><th>税率</th><th>領収書</th><th>コメント</th><th class="r">金額</th></tr></thead><tbody>
         ${lines.map((l, i) => `<tr><td class="num small">${fmtDate(l.date)}</td><td>${esc(l.category)}</td><td><div class="cell-main"><b>${esc(l.payee)}</b>${l.invoiceNo ? `<span class="num">${esc(l.invoiceNo)}</span>` : ""}</div></td>
           <td><div class="cell-main" style="white-space:normal"><span style="color:var(--text);font-size:13.5px">${esc(l.purpose)}</span>${l.note ? `<span>${esc(l.note)}</span>` : ""}</div></td><td class="small">${esc(D.PAY_METHODS[l.payMethod] || "")}</td>
-          <td class="small">${esc(D.TAX[l.taxRate || "10"])}${l.taxRate === "mix" ? `<br><span class="muted">8%：${D.yen(l.amount8)}</span>` : ""}</td><td>${rcCell(l, i)}</td><td class="r">${money(l.amount)}</td></tr>`).join("")}
-        </tbody><tfoot><tr><td colspan="7">合計（${lines.length}明細）</td><td class="r amt">${D.yen(c.total)}</td></tr></tfoot></table></div>`;
+          <td class="small">${esc(D.TAX[l.taxRate || "10"])}${l.taxRate === "mix" ? `<br><span class="muted">8%：${D.yen(l.amount8)}</span>` : ""}</td><td>${rcCell(l, i)}</td><td>${lcCell(c, l, i)}</td><td class="r">${money(l.amount)}</td></tr>`).join("")}
+        </tbody><tfoot><tr><td colspan="8">合計（${lines.length}明細）</td><td class="r amt">${D.yen(c.total)}</td></tr></tfoot></table></div>`;
 
     // 操作パネル
     const acts = [];
@@ -100,6 +103,7 @@ export const claimDetail = {
         <section class="card"><div class="card-head"><h3>明細</h3><span class="sub">領収書を押すと拡大表示します</span></div>${linesHtml}</section>
         <section class="card"><div class="card-head"><h3>コメント</h3><span class="sub">申請者・承認担当者・管理者のやり取り。送信後は変更できません</span></div><div class="card-body stack" style="gap:12px">
           <div id="commentBox">${commentCache.id === c.id && commentCache.list ? comments(commentCache.list) : loadingBox(2)}</div>
+          <div class="field"><label for="cmtLine">コメントの対象</label><select id="cmtLine">${options([["", "申請全体"], ...lines.map((l, i) => [l.id || "", lineLabel(c, l, i)])], "")}</select></div>
           <div class="field"><label for="cmt" class="sr-only">コメント</label><textarea id="cmt" maxlength="1000" rows="2" placeholder="質問や補足を入力（関係者に通知されます）"></textarea></div>
           <div><button class="btn sm" id="cmtSend">${icon("send", "sm")}コメントを送る</button></div></div></section>
         <section class="card"><div class="card-head"><h3>処理履歴</h3><span class="sub">変更・削除できない監査ログ</span></div><div class="card-body" id="auditBox">
@@ -127,18 +131,31 @@ export const claimDetail = {
       try { const r = await receiptUrl(l.receiptId); if (!r) throw new Error(); openViewer(r); } catch (e) { toast("領収書を読み込めませんでした", "error"); } finally { b.disabled = false; }
     });
     $$("[data-do]", root).forEach(b => b.onclick = () => act(b.dataset.do, c, b));
-    const showComments = () => loadComments(c.id).then(list => { commentCache = { id: c.id, list }; const box = $("#commentBox"); if (box) box.innerHTML = comments(list); }).catch(() => { const box = $("#commentBox"); if (box) box.innerHTML = `<span class="muted">コメントを読み込めませんでした</span>`; });
-    if (commentCache.id !== c.id) showComments();
+    markCommentsSeen(c);
+    const showComments = () => loadComments(c.id).then(list => {
+      commentCache = { id: c.id, count: c.commentCount | 0, list };
+      const box = $("#commentBox"); if (box) box.innerHTML = comments(list);
+      $$("[data-lc]").forEach(el => { const n = lineCommentCount(list, el.dataset.lc); el.querySelector("span").textContent = n ? String(n) : ""; });
+    }).catch(() => { const box = $("#commentBox"); if (box) box.innerHTML = `<span class="muted">コメントを読み込めませんでした</span>`; });
+    // ほかの人がコメントすると件数が変わるので、そのときだけ読み直す
+    if (commentCache.id !== c.id || commentCache.count !== (c.commentCount | 0)) showComments();
+    $$("[data-lc]", root).forEach(b => b.onclick = () => { const sel = $("#cmtLine"); sel.value = b.dataset.lc; $("#cmt").scrollIntoView({ block: "center" }); $("#cmt").focus(); });
     $("#cmtSend", root).onclick = async e => {
       const ta = $("#cmt"), body = ta.value.trim(); if (!body) { ta.focus(); return; }
       e.currentTarget.disabled = true;
-      try { await addComment(c, body); ta.value = ""; toast("コメントを送りました"); await showComments(); } catch (err) { toast(errMsg(err), "error"); } finally { const b = $("#cmtSend"); if (b) b.disabled = false; }
+      const lid = $("#cmtLine").value, idx = (c.lines || []).findIndex(l => l.id === lid);
+      const line = lid && idx >= 0 ? { id: lid, label: `明細${idx + 1}` } : null;
+      try { await addComment(c, body, line); ta.value = ""; $("#cmtLine").value = ""; toast("コメントを送りました"); } catch (err) { toast(errMsg(err), "error"); } finally { const b = $("#cmtSend"); if (b) b.disabled = false; }
     };
   },
 };
 function comments(list) {
   if (!list.length) return `<span class="muted small">まだコメントはありません</span>`;
-  return `<ul class="timeline">${list.map(x => `<li><span class="tdot">${icon("user")}</span><div><div><b>${esc(x.authorName || userName(x.author))}</b>　<span class="when">${fmtTs(x.at)}</span></div><div class="comment">${esc(x.body)}</div></div></li>`).join("")}</ul>`;
+  return `<ul class="timeline">${list.map(x => `<li><span class="tdot">${icon("message")}</span><div><div><b>${esc(x.authorName || userName(x.author))}</b>　<span class="when">${fmtTs(x.at)}</span>${x.lineLabel ? `　<span class="tag">${esc(x.lineLabel)}</span>` : ""}</div><div class="comment">${esc(x.body)}</div></div></li>`).join("")}</ul>`;
+}
+function lcCell(c, l, i) {
+  const n = commentCache.id === c.id ? lineCommentCount(commentCache.list, l.id) : 0;
+  return `<button class="btn sm ghost" data-lc="${esc(l.id || "")}" aria-label="明細${i + 1}にコメント" title="この明細にコメント">${icon("message", "sm")}<span>${n || ""}</span></button>`;
 }
 function rcCell(l, i) {
   if (!l.receiptId) return `<span class="muted small">なし</span>`;

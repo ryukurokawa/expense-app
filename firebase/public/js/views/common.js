@@ -1,5 +1,5 @@
 /* 画面共通：申請の抽出・一覧の部品 */
-import { S, userName, deptName, actor, today } from "../store.js";
+import { S, userName, deptName, actor, today, hasNewComments } from "../store.js";
 import * as D from "../domain.js";
 import { esc, icon, fmtDate, fmtTs, toMs, statusBadge, money, stateBox, loadingBox, th, sortRows } from "../ui.js";
 
@@ -63,12 +63,18 @@ export function claimTable(list, { sort = { key: "submitted", dir: "desc" }, sel
     </tbody></table></div>`;
   const mobile = `<div class="list only-mobile">${rows.map(c => `<a class="list-item" href="#/claim/${esc(c.id)}${q}">
       ${select && selectable(c) ? `<input type="checkbox" data-sel="${esc(c.id)}" aria-label="${esc(c.no)}を選択"${sel.has(c.id) ? " checked" : ""}>` : `<span class="li-icon">${icon(c.kind === "transport" ? "train" : "receipt")}</span>`}
-      <span class="li-main"><b>${esc(claimTitle(c))}</b><span>${showOwner ? esc(userName(c.owner)) + "・" : ""}${periodLabel(c)}・${esc(deptName(c.departmentId))}</span></span>
+      <span class="li-main"><b>${esc(claimTitle(c))}</b><span>${showOwner ? esc(userName(c.owner)) + "・" : ""}${periodLabel(c)}・${esc(deptName(c.departmentId))}</span>${c.commentCount ? `<span>${commentTag(c)}</span>` : ""}</span>
       <span class="li-side">${money(c.total)}${statusBadge(c.status)}</span></a>`).join("")}</div>`;
   return desktop + mobile;
 }
+export function commentTag(c) {
+  if (!c.commentCount) return "";
+  const nw = hasNewComments(c);
+  return `<span class="tag${nw ? " new" : ""}" title="コメント${c.commentCount}件${nw ? "（新着あり）" : ""}">${icon("message", "sm")}${c.commentCount}${nw ? " 新着" : ""}</span>`;
+}
 function flags(c) {
   const f = [];
+  const ct = commentTag(c); if (ct) f.push(ct);
   if (isLongPending(c)) f.push(`<span class="tag warn">長期未処理</span>`);
   if (c.status === "scheduled" && c.adhoc) f.push(`<span class="tag">臨時精算</span>`);
   return f.length ? " " + f.join(" ") : "";

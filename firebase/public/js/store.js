@@ -282,10 +282,34 @@ export async function loadComments(claimId) {
   const s = await S.fb.getDocs(S.fb.collection(S.db, "claims", claimId, "comments"));
   return s.docs.map(d => ({ id: d.id, ...d.data({ serverTimestamps: "estimate" }) })).sort((a, b) => toMs(a.at) - toMs(b.at));
 }
-export async function addComment(claim, body) {
-  await S.fb.addDoc(S.fb.collection(S.db, "claims", claim.id, "comments"), { author: S.uid, authorName: (S.me?.name || "").slice(0, 40), body: body.slice(0, 1000), at: ts() });
+/* コメントの追加：申請の件数（commentCount）を1つ進め、comments/c{件数} を同じ書き込みで作る。
+ * ほかの人と同時に送った場合はルールで拒否されるので、最新の件数を読み直して1回だけやり直す */
+export async function addComment(claim, body, line = null) {
+  const { getDoc, writeBatch } = S.fb;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const cur = await getDoc(ref("claims", claim.id));
+    const n = ((cur.exists() ? cur.data().commentCount : 0) | 0) + 1;
+    const b = writeBatch(S.db);
+    const c = { author: S.uid, authorName: (S.me?.name || "").slice(0, 40), body: body.slice(0, 1000), at: ts() };
+    if (line) { c.lineId = line.id; c.lineLabel = line.label.slice(0, 80); }
+    b.set(S.fb.doc(S.db, "claims", claim.id, "comments", "c" + n), c);
+    b.update(ref("claims", claim.id), { commentCount: n, lastCommentAt: ts(), lastCommentBy: S.uid });
+    try { await b.commit(); break; }
+    catch (e) { if (attempt === 1 || e?.code !== "permission-denied") throw e; }
+  }
+  markCommentsSeen({ ...claim, lastCommentAt: Date.now() });
   const to = claim.owner === S.uid ? (claim.approverId ? [claim.approverId] : adminIds()) : [claim.owner];
-  notify(to, { type: "comment", claimId: claim.id, title: `${S.me?.name || ""}さんがコメントしました（${claim.no}）`, body: body.slice(0, 200) });
+  notify(to, { type: "comment", claimId: claim.id, title: `${S.me?.name || ""}さんがコメントしました（${claim.no}${line ? "・" + line.label : ""}）`, body: body.slice(0, 200) });
+}
+/* コメントの既読（この端末・利用者ごとの表示用。読んだ時刻を申請ごとに覚える） */
+const seenKey = () => "aperta.commentSeen." + (S.uid || "");
+function seenMap() { try { return JSON.parse(localStorage.getItem(seenKey()) || "{}"); } catch (e) { return {}; } }
+export function markCommentsSeen(claim) {
+  try { const m = seenMap(); m[claim.id] = Math.max(Date.now(), toMs(claim.lastCommentAt)); localStorage.setItem(seenKey(), JSON.stringify(m)); } catch (e) { }
+}
+export function hasNewComments(claim) {
+  if (!claim.commentCount || !claim.lastCommentAt || claim.lastCommentBy === S.uid) return false;
+  return toMs(claim.lastCommentAt) > (seenMap()[claim.id] || 0);
 }
 export async function deleteDraft(claim) { await S.fb.deleteDoc(ref("claims", claim.id)); }
 
