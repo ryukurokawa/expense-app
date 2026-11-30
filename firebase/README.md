@@ -78,12 +78,12 @@ npm run test:e2e           # 画面の自動テスト（申請→コメント→
 2. 「Authentication」→「ログイン方法」で **メール / パスワード** を有効にする。
 3. 「Firestore Database」→ ロケーション **asia-northeast1（東京）**、**本番環境モード** で作成。
 4. 「プロジェクトの設定」→ ウェブアプリを追加し、`firebaseConfig` を控える。
-5. `public/firebase-config.example.js` を `public/firebase-config.js` にコピーして値を書き込む（Git には上げません）。
+5. `public/firebase-config.example.js` を `public/firebase-config.production.js` にコピーして値を書き込む（Git には上げません）。`npm run deploy` がこれを `firebase-config.js` にコピーしてから公開するので、`npm run dev` でエミュレータ用に書き換わっていても本番に影響しません。
 
 ```sh
 npx firebase-tools login
 npx firebase-tools use --add
-npx firebase-tools deploy --only firestore:rules,firestore:indexes,hosting
+npm run deploy
 ```
 
 「Authentication」→「テンプレート」で確認メールの言語を日本語にしておくと親切です。
