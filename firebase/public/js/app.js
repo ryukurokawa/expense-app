@@ -170,6 +170,8 @@ const AUTH_ERR = {
   "auth/network-request-failed": "通信できませんでした。通信状況を確認してください。", "auth/user-disabled": "このアカウントは利用できません。",
 };
 let pendingName = "";
+function safeGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+function safeSet(k, v) { try { localStorage.setItem(k, String(v)); } catch (e) { } }
 function authScreen(mode, msg = "", bad = false) {
   current = null;
   const co = S.settings.company || "";
@@ -197,7 +199,7 @@ function authScreen(mode, msg = "", bad = false) {
       <div class="alert info">${icon("info")}<div class="grow">しばらくたっても切り替わらない場合は、社内の管理者（経理担当）に連絡してください。</div></div>
       <div class="auth-links"><button data-auth="logout">ログアウト</button></div>`,
     verify: `<div><h2>メールアドレスを確認してください</h2><p><b>${esc(S.authUser?.email || "")}</b> に確認用のメールを送りました。メール内のリンクを開いてから、下のボタンを押してください。</p></div>${m}
-      <div class="alert info">${icon("mail")}<div class="grow">メールが届かない場合は、迷惑メールフォルダを確認するか、再送してください。</div></div>
+      <div class="alert info">${icon("mail")}<div class="grow">届くまで数分かかることがあります。見当たらない場合は<b>迷惑メール</b>フォルダも確認してください（Gmail は「迷惑メール」「プロモーション」「すべてのメール」も）。差出人は <b>noreply@${esc((window.FIREBASE_CONFIG?.projectId || "") + ".firebaseapp.com")}</b>、件名は「メールアドレスの確認」などです。再送は1分以上あけてください。</div></div>
       <button class="btn primary lg block" data-auth="verified">確認が済んだので続ける</button>
       <div class="auth-links"><button data-auth="resend">確認メールを再送する</button><button data-auth="logout">ログアウト</button></div>`,
     denied: `<div><h2>このメールアドレスでは登録できません</h2><p>会社で許可されたメールアドレス（会社のドメイン）で登録してください。わからない場合は社内の管理者に確認してください。</p></div>${m}
@@ -217,7 +219,14 @@ function authScreen(mode, msg = "", bad = false) {
   $$("[data-auth]").forEach(b => b.onclick = async () => {
     const a = b.dataset.auth;
     if (a === "logout") return S.fb.signOut(S.auth);
-    if (a === "resend") { try { await S.fb.sendEmailVerification(S.auth.currentUser); authScreen("verify", "確認メールを再送しました。"); } catch (e) { authScreen("verify", AUTH_ERR[e?.code] || "再送できませんでした。しばらくしてからお試しください。", true); } return; }
+    if (a === "resend") {
+      const KEY = "aperta.verifySentAt", last = Number(safeGet(KEY) || 0), wait = Math.ceil((last + 60000 - Date.now()) / 1000);
+      if (wait > 0) return authScreen("verify", `確認メールは送信済みです。再送するには ${wait} 秒お待ちください。`, true);
+      b.disabled = true;
+      try { await S.fb.sendEmailVerification(S.auth.currentUser); safeSet(KEY, Date.now()); authScreen("verify", "確認メールを再送しました。数分たっても届かない場合は迷惑メールフォルダを確認してください。"); }
+      catch (e) { console.error("sendEmailVerification", e); authScreen("verify", e?.code === "auth/too-many-requests" ? "短時間に何度も送信したため、一時的に送信が止められています。最後に届いたメールのリンクを開くか、しばらく（30分ほど）待ってから再送してください。" : (AUTH_ERR[e?.code] || `再送できませんでした（${e?.code || "不明なエラー"}）。しばらくしてからお試しください。`), true); }
+      return;
+    }
     if (a === "verified") {
       b.disabled = true;
       try { await S.auth.currentUser.reload(); await S.auth.currentUser.getIdToken(true); } catch (e) { }
@@ -247,7 +256,7 @@ async function submitAuth(mode) {
       pendingName = name.slice(0, 40);
       const cred = await fb.createUserWithEmailAndPassword(S.auth, email, pass);
       try { await fb.updateProfile(cred.user, { displayName: pendingName }); } catch (e) { }
-      try { await fb.sendEmailVerification(cred.user); } catch (e) { }
+      try { await fb.sendEmailVerification(cred.user); safeSet("aperta.verifySentAt", Date.now()); } catch (e) { console.error("sendEmailVerification", e); }
     } else if (mode === "reset") {
       if (!email) throw { code: "x", message: "メールアドレスを入力してください。" };
       try { await fb.sendPasswordResetEmail(S.auth, email); } catch (e) { if (e?.code !== "auth/user-not-found") throw e; }

@@ -5,6 +5,7 @@ import { esc, icon, money, fmtDate, fmtDateLong, fmtTs, toMs, statusBadge, state
 import { allClaims, claimTitle, kindLabel, periodLabel, expectedPayDate, submittedDate, go } from "./common.js";
 
 let auditCache = { id: null, rev: -1, list: null, error: null };
+let cmtTarget = { id: null, line: "" }; // 画面が再描画されても、選んだコメントの対象を保つ
 let commentCache = { id: null, count: -1, list: null };
 /* 明細の呼び名（コメントの対象表示用） */
 export const lineLabel = (c, l, i) => `明細${i + 1}（${c.kind === "transport" ? `${l.from || ""}→${l.to || ""}` : (l.category || l.payee || "")} ${D.yen(l.amount)}）`;
@@ -103,7 +104,7 @@ export const claimDetail = {
         <section class="card"><div class="card-head"><h3>明細</h3><span class="sub">領収書を押すと拡大表示します</span></div>${linesHtml}</section>
         <section class="card"><div class="card-head"><h3>コメント</h3><span class="sub">申請者・承認担当者・管理者のやり取り。送信後は変更できません</span></div><div class="card-body stack" style="gap:12px">
           <div id="commentBox">${commentCache.id === c.id && commentCache.list ? comments(commentCache.list) : loadingBox(2)}</div>
-          <div class="field"><label for="cmtLine">コメントの対象</label><select id="cmtLine">${options([["", "申請全体"], ...lines.map((l, i) => [l.id || "", lineLabel(c, l, i)])], "")}</select></div>
+          <div class="field"><label for="cmtLine">コメントの対象</label><select id="cmtLine">${options([["", "申請全体"], ...lines.map((l, i) => [l.id || "", lineLabel(c, l, i)])], cmtTarget.id === c.id ? cmtTarget.line : "")}</select></div>
           <div class="field"><label for="cmt" class="sr-only">コメント</label><textarea id="cmt" maxlength="1000" rows="2" placeholder="質問や補足を入力（関係者に通知されます）"></textarea></div>
           <div><button class="btn sm" id="cmtSend">${icon("send", "sm")}コメントを送る</button></div></div></section>
         <section class="card"><div class="card-head"><h3>処理履歴</h3><span class="sub">変更・削除できない監査ログ</span></div><div class="card-body" id="auditBox">
@@ -139,13 +140,14 @@ export const claimDetail = {
     }).catch(() => { const box = $("#commentBox"); if (box) box.innerHTML = `<span class="muted">コメントを読み込めませんでした</span>`; });
     // ほかの人がコメントすると件数が変わるので、そのときだけ読み直す
     if (commentCache.id !== c.id || commentCache.count !== (c.commentCount | 0)) showComments();
-    $$("[data-lc]", root).forEach(b => b.onclick = () => { const sel = $("#cmtLine"); sel.value = b.dataset.lc; $("#cmt").scrollIntoView({ block: "center" }); $("#cmt").focus(); });
+    $("#cmtLine", root).onchange = e => { cmtTarget = { id: c.id, line: e.target.value }; };
+    $$("[data-lc]", root).forEach(b => b.onclick = () => { const sel = $("#cmtLine"); sel.value = b.dataset.lc; cmtTarget = { id: c.id, line: sel.value }; $("#cmt").scrollIntoView({ block: "center" }); $("#cmt").focus(); });
     $("#cmtSend", root).onclick = async e => {
       const ta = $("#cmt"), body = ta.value.trim(); if (!body) { ta.focus(); return; }
       e.currentTarget.disabled = true;
       const lid = $("#cmtLine").value, idx = (c.lines || []).findIndex(l => l.id === lid);
       const line = lid && idx >= 0 ? { id: lid, label: `明細${idx + 1}` } : null;
-      try { await addComment(c, body, line); ta.value = ""; $("#cmtLine").value = ""; toast("コメントを送りました"); } catch (err) { toast(errMsg(err), "error"); } finally { const b = $("#cmtSend"); if (b) b.disabled = false; }
+      try { await addComment(c, body, line); ta.value = ""; $("#cmtLine").value = ""; cmtTarget = { id: null, line: "" }; toast("コメントを送りました"); } catch (err) { toast(errMsg(err), "error"); } finally { const b = $("#cmtSend"); if (b) b.disabled = false; }
     };
   },
 };
