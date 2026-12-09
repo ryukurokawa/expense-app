@@ -1,7 +1,7 @@
 /* 従業員向け：ホーム・精算予定・通知・マイページ */
-import { S, userName, deptName, role, markRead, updateMyProfile, errMsg, today, isAdmin } from "../store.js";
+import { S, userName, deptName, role, markRead, updateMyProfile, makeAvatar, errMsg, today, isAdmin } from "../store.js";
 import * as D from "../domain.js";
-import { esc, icon, money, fmtDate, fmtDateLong, fmtTs, fmtAgo, toMs, statusBadge, stateBox, loadingBox, toast, dialog, confirmDialog, options, initials, $, $$, refresh } from "./kit.js";
+import { esc, icon, money, fmtDate, fmtDateLong, fmtTs, fmtAgo, toMs, statusBadge, stateBox, loadingBox, toast, dialog, confirmDialog, options, initials, avatar, $, $$, refresh } from "./kit.js";
 import { myClaims, claimTitle, periodLabel, expectedPayDate, sumTotal, go } from "./common.js";
 
 const row = (c, from, side) => `<a class="list-item" href="#/claim/${esc(c.id)}?from=${from}"><span class="li-icon">${icon(c.kind === "transport" ? "train" : "receipt")}</span>
@@ -101,8 +101,11 @@ export const me = {
   render() {
     const u = S.me || {};
     return `<div class="page-head"><div><h2>マイページ</h2><p>登録情報と精算の受取方法を確認できます。所属・権限・承認担当者の変更は管理者に依頼してください。</p></div></div>
-      <section class="card"><div class="card-body inline" style="gap:14px;flex-wrap:nowrap"><span class="avatar lg">${esc(initials(u.name))}</span><div class="cell-main"><b style="font-size:16px">${esc(u.name)}</b><span>${esc(u.email)}</span></div>
-        <button class="btn sm right" data-editname>${icon("pencil", "sm")}氏名を変更</button></div>
+      <section class="card"><div class="card-body inline" style="gap:14px;flex-wrap:nowrap"><button class="avatar-edit" data-avatar title="プロフィール画像を変更" aria-label="プロフィール画像を変更">${avatar(u, "xl")}<span class="avatar-cam">${icon("camera", "sm")}</span></button>
+        <div class="cell-main"><b style="font-size:16px">${esc(u.name)}</b><span>${esc(u.email)}</span>
+          <span class="inline" style="gap:6px;margin-top:6px"><button class="btn sm" data-avatar>${icon("camera", "sm")}${u.avatar ? "画像を変更" : "画像を設定"}</button>${u.avatar ? `<button class="btn sm ghost" data-avatar-del>画像を削除</button>` : ""}</span></div>
+        <button class="btn sm right" data-editname>${icon("pencil", "sm")}氏名を変更</button>
+        <input type="file" id="avFile" accept="image/*" hidden></div>
         <div class="card-body" style="border-top:1px solid var(--border)"><dl class="dl">
           <dt>所属事業部</dt><dd>${esc(deptName(u.departmentId))}</dd><dt>役職</dt><dd>${esc(u.title || "—")}</dd>
           <dt>従業員番号</dt><dd>${esc(u.employeeNo || "—")}</dd><dt>権限</dt><dd>${esc(D.ROLES[role()]?.label || "")}</dd>
@@ -120,6 +123,15 @@ export const me = {
       const r = await dialog({ title: "氏名を変更", fields: `<div class="field"><label for="nn">氏名</label><input type="text" id="nn" name="name" value="${esc(S.me?.name || "")}" maxlength="40"></div>`, ok: "保存", validate: d => !d.name });
       if (!r) return; try { await updateMyProfile({ name: r.name }); toast("氏名を変更しました"); } catch (e) { toast(errMsg(e), "error"); }
     };
+    const file = $("#avFile", root);
+    $$("[data-avatar]", root).forEach(b => b.onclick = () => file.click());
+    file.onchange = async () => {
+      const f = file.files?.[0]; file.value = ""; if (!f) return;
+      try { await updateMyProfile({ avatar: await makeAvatar(f) }); toast("プロフィール画像を設定しました"); }
+      catch (e) { toast({ "avatar/type": "画像ファイルを選んでください", "avatar/size": "画像が大きすぎます。別の画像をお試しください", "avatar/decode": "この画像は読み込めませんでした。JPEG か PNG をお試しください" }[e?.code] || errMsg(e), "error"); }
+    };
+    const del = $("[data-avatar-del]", root);
+    if (del) del.onclick = async () => { if (!await confirmDialog("プロフィール画像を削除しますか？", "頭文字の表示に戻ります。", { ok: "削除する", danger: true })) return; try { await updateMyProfile({ avatar: null }); toast("プロフィール画像を削除しました"); } catch (e) { toast(errMsg(e), "error"); } };
     $("[data-reset]", root).onclick = async () => { try { await S.fb.sendPasswordResetEmail(S.auth, S.me.email); toast("再設定メールを送りました"); } catch (e) { toast("送信できませんでした。時間をおいてお試しください", "error"); } };
     $("[data-logout]", root).onclick = async () => { if (await confirmDialog("ログアウトしますか？", "", { ok: "ログアウト" })) S.fb.signOut(S.auth); };
   },

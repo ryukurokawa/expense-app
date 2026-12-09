@@ -99,6 +99,15 @@ svg.i.lg { width: 22px; height: 22px; }
 .user-chip:hover { border-color: var(--border-strong); }
 .avatar { width: 28px; height: 28px; border-radius: 50%; background: var(--navy-3); color: #fff; display: grid; place-items: center; font-size: 12px; font-weight: 700; flex: none; }
 .avatar.lg { width: 44px; height: 44px; font-size: 16px; }
+.avatar.sm { width: 22px; height: 22px; font-size: 10.5px; }
+.avatar.xl { width: 64px; height: 64px; font-size: 24px; }
+img.avatar { object-fit: cover; background: var(--surface-2); }
+.who { display: inline-flex; align-items: center; gap: 6px; }
+.avatar-edit { position: relative; padding: 0; border: 0; background: none; cursor: pointer; border-radius: 50%; flex: none; }
+.avatar-edit:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.avatar-cam { position: absolute; right: -2px; bottom: -2px; width: 24px; height: 24px; border-radius: 50%; background: #fff; border: 1px solid var(--border-strong); display: grid; place-items: center; color: var(--text-2); }
+.timeline .tdot.avatar { border: 0; font-size: 10px; color: #fff; background: var(--navy-3); }
+.timeline img.tdot.avatar { background: var(--surface-2); }
 .user-chip .meta { display: flex; flex-direction: column; line-height: 1.2; text-align: left; }
 .user-chip .meta b { font-size: 12.5px; font-weight: 500; }
 .user-chip .meta small { font-size: 11px; color: var(--text-3); }

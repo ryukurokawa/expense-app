@@ -62,7 +62,12 @@ service cloud.firestore {
           && optStr(x.get('approverId', null), 128)
           && x.get('approverId', null) != u
           && x.get('payoutMethod', 'bank') in ['bank', 'cash']
-          && optStr(x.get('employeeNo', null), 20);
+          && optStr(x.get('employeeNo', null), 20)
+          && validAvatar(x.get('avatar', null));
+      }
+      // プロフィール画像：アプリで縮小した JPEG（data URL）だけ。大きさにも上限
+      function validAvatar(v) {
+        return v == null || (v is string && v.size() <= 40000 && v.matches('^data:image/jpeg;base64,[A-Za-z0-9+/=]+$'));
       }
       // 一般従業員が読めるのは、本人・オーナー・管理者・承認担当者の会員情報だけ（ほかの従業員のメール等は見えない）
       allow read: if signedIn() && (uid() == u || isAdmin()
@@ -84,10 +89,12 @@ service cloud.firestore {
               && getAfter(/databases/$(database)/documents/meta/owner).data.uid == uid()));
       allow update: if validProfile(d()) && d().updatedAt == request.time && (
           // 本人：氏名と受取方法だけ
-          (uid() == u && changed().hasOnly(['name', 'payoutMethod', 'updatedAt']))
+          (uid() == u && changed().hasOnly(['name', 'payoutMethod', 'avatar', 'updatedAt']))
           // 管理者：権限・所属・承認担当者など。自分の権限・状態は変えられない。オーナーの変更とオーナーへの昇格はオーナーだけ
           || (isAdmin()
-            && changed().hasOnly(['name', 'role', 'status', 'departmentId', 'title', 'approverId', 'payoutMethod', 'employeeNo', 'updatedAt', 'updatedBy'])
+            && changed().hasOnly(['name', 'role', 'status', 'departmentId', 'title', 'approverId', 'payoutMethod', 'employeeNo', 'avatar', 'updatedAt', 'updatedBy'])
+            // 管理者がほかの人の画像についてできるのは削除だけ（不適切な画像への対応）
+            && (!changed().hasAny(['avatar']) || d().get('avatar', null) == null)
             && d().updatedBy == uid()
             && (uid() != u || !changed().hasAny(['role', 'status']))
             && (isOwnerRole() || (resource.data.role != 'owner' && d().role != 'owner'))));

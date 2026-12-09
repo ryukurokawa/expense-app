@@ -1,7 +1,7 @@
 /* 申請の詳細：内容・領収書・進捗・処理履歴と、権限に応じた操作 */
-import { S, userName, deptName, actor, transition, deleteDraft, loadAudit, loadComments, addComment, markCommentsSeen, receiptUrl, errMsg, isAdmin, today } from "../store.js";
+import { S, userName, userOf, deptName, actor, transition, deleteDraft, loadAudit, loadComments, addComment, markCommentsSeen, receiptUrl, errMsg, isAdmin, today } from "../store.js";
 import * as D from "../domain.js";
-import { esc, icon, money, fmtDate, fmtDateLong, fmtTs, toMs, statusBadge, stateBox, loadingBox, toast, dialog, confirmDialog, openViewer, options, $, $$, refresh } from "./kit.js";
+import { esc, icon, money, fmtDate, fmtDateLong, fmtTs, toMs, statusBadge, stateBox, loadingBox, toast, dialog, confirmDialog, openViewer, options, avatar, $, $$, refresh } from "./kit.js";
 import { allClaims, claimTitle, kindLabel, periodLabel, expectedPayDate, submittedDate, go } from "./common.js";
 
 let auditCache = { id: null, rev: -1, list: null, error: null };
@@ -92,7 +92,7 @@ export const claimDetail = {
           <div class="amount-hero"><b>${D.yen(c.total)}</b><span class="muted">${lines.length}明細・${periodLabel(c)}</span></div>
           ${stepper}
           <dl class="dl">
-            <dt>申請者</dt><dd>${esc(userName(c.owner))}${S.users.get(c.owner)?.title ? `<span class="muted small">（${esc(S.users.get(c.owner).title)}）</span>` : ""}</dd>
+            <dt>申請者</dt><dd class="inline" style="gap:6px;flex-wrap:nowrap">${avatar(userOf(c.owner), "sm")}${esc(userName(c.owner))}${S.users.get(c.owner)?.title ? `<span class="muted small">（${esc(S.users.get(c.owner).title)}）</span>` : ""}</dd>
             <dt>事業部</dt><dd>${esc(deptName(c.departmentId))}</dd>
             <dt>区分</dt><dd>${kindLabel(c)}</dd>
             <dt>申請日時</dt><dd class="num">${fmtTs(c.submittedAt)}</dd>
@@ -153,7 +153,7 @@ export const claimDetail = {
 };
 function comments(list) {
   if (!list.length) return `<span class="muted small">まだコメントはありません</span>`;
-  return `<ul class="timeline">${list.map(x => `<li><span class="tdot">${icon("message")}</span><div><div><b>${esc(x.authorName || userName(x.author))}</b>　<span class="when">${fmtTs(x.at)}</span>${x.lineLabel ? `　<span class="tag">${esc(x.lineLabel)}</span>` : ""}</div><div class="comment">${esc(x.body)}</div></div></li>`).join("")}</ul>`;
+  return `<ul class="timeline">${list.map(x => `<li>${avatar({ ...userOf(x.author), name: x.authorName || userName(x.author) }, "tdot")}<div><div><b>${esc(x.authorName || userName(x.author))}</b>　<span class="when">${fmtTs(x.at)}</span>${x.lineLabel ? `　<span class="tag">${esc(x.lineLabel)}</span>` : ""}</div><div class="comment">${esc(x.body)}</div></div></li>`).join("")}</ul>`;
 }
 function lcCell(c, l, i) {
   const n = commentCache.id === c.id ? lineCommentCount(commentCache.list, l.id) : 0;

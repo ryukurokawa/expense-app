@@ -1,6 +1,6 @@
 /* 起動・認証・レイアウト・ルーティング */
 import { S, connect, ensureUserDoc, watchMe, startData, resetState, onChange, isAdmin, canApprove, role, errMsg } from "./store.js";
-import { $, $$, esc, icon, toast, initials, confirmDialog } from "./ui.js";
+import { $, $$, esc, icon, toast, initials, avatar, confirmDialog } from "./ui.js";
 import { ROLES } from "./domain.js";
 import * as V from "./views/index.js";
 import { setRefresher } from "./views/kit.js";
@@ -112,7 +112,7 @@ function renderFrame() {
   $$("#nav a, #bottomNav a").forEach(a => a.dataset.r === key ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
   const unread = S.notifications.filter(n => !n.read).length;
   $("#bell").innerHTML = icon("bell") + (unread ? `<span class="dot">${unread > 99 ? "99+" : unread}</span>` : "");
-  $("#userChip").innerHTML = `<span class="avatar">${esc(initials(S.me?.name))}</span><span class="meta"><b>${esc(S.me?.name)}</b><small>${esc(ROLES[role()]?.label || "")}</small></span>${icon("chevronDown", "sm")}`;
+  $("#userChip").innerHTML = `${avatar(S.me)}<span class="meta"><b>${esc(S.me?.name)}</b><small>${esc(ROLES[role()]?.label || "")}</small></span>${icon("chevronDown", "sm")}`;
   $("#sideFoot").textContent = `${S.me?.email || ""}`;
 }
 let renderTimer = 0;

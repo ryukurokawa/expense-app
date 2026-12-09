@@ -1,7 +1,7 @@
 /* 画面共通：申請の抽出・一覧の部品 */
-import { S, userName, deptName, actor, today, hasNewComments } from "../store.js";
+import { S, userName, userOf, deptName, actor, today, hasNewComments } from "../store.js";
 import * as D from "../domain.js";
-import { esc, icon, fmtDate, fmtTs, toMs, statusBadge, money, stateBox, loadingBox, th, sortRows } from "../ui.js";
+import { esc, icon, fmtDate, fmtTs, toMs, statusBadge, money, stateBox, loadingBox, th, sortRows, avatar } from "../ui.js";
 
 export const go = h => { location.hash = h; };
 export const allClaims = () => [...S.claims.values()];
@@ -54,7 +54,7 @@ export function claimTable(list, { sort = { key: "submitted", dir: "desc" }, sel
     ${rows.map(c => `<tr class="click${sel && sel.has(c.id) ? " sel" : ""}" data-href="#/claim/${esc(c.id)}${q}">
       ${select ? `<td class="w-check">${selectable(c) ? `<input type="checkbox" data-sel="${esc(c.id)}" aria-label="${esc(c.no)}を選択"${sel.has(c.id) ? " checked" : ""}>` : ""}</td>` : ""}
       <td class="num small">${esc(c.no)}</td>
-      ${showOwner ? `<td class="nw">${esc(userName(c.owner) !== "—" ? userName(c.owner) : c.ownerName)}</td>` : ""}
+      ${showOwner ? `<td class="nw"><span class="who">${avatar({ ...userOf(c.owner), name: userName(c.owner) !== "—" ? userName(c.owner) : c.ownerName }, "sm")}${esc(userName(c.owner) !== "—" ? userName(c.owner) : c.ownerName)}</span></td>` : ""}
       <td class="small nw" title="${esc(deptName(c.departmentId))}">${esc(deptName(c.departmentId).replace(/（.*?）/, ""))}</td>
       <td><div class="cell-main"><b>${esc(claimTitle(c))}</b><span>${kindLabel(c)}・${c.lineCount || 0}明細${flags(c)}</span></div></td>
       <td class="num small">${periodLabel(c)}</td>

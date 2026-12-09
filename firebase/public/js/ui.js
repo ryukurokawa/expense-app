@@ -34,6 +34,13 @@ export function fmtAgo(t) {
 export const fmtMonth = ym => { if (!ym) return ""; const [y, m] = ym.split("-"); return `${y}年${Number(m)}月`; };
 export const money = n => `<span class="amt">${yen(n)}</span>`;
 export const initials = name => (String(name || "?").trim().replace(/\s+/g, "").slice(0, 1) || "?");
+const AVATAR_RE = /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/;
+/* プロフィール画像（未設定なら氏名の頭文字）。u は { name, avatar } */
+export function avatar(u, cls = "") {
+  return u?.avatar && AVATAR_RE.test(u.avatar)
+    ? `<img class="avatar ${cls}" src="${u.avatar}" alt="" loading="lazy">`
+    : `<span class="avatar ${cls}" aria-hidden="true">${esc(initials(u?.name))}</span>`;
+}
 
 /* ---------- 部品 ---------- */
 export function statusBadge(st) { const s = STATUS[st] || STATUS.draft; return `<span class="badge t-${s.tone}">${s.label}</span>`; }

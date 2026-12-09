@@ -26,6 +26,8 @@ export const isAdmin = () => S.me?.status === "active" && D.isAdminRole(role());
 export const canApprove = () => S.me?.status === "active" && D.canApproveRole(role());
 export const actor = () => ({ uid: S.uid, role: role(), status: S.me?.status });
 export const userName = id => (id && S.users.get(id)?.name) || (id === S.uid ? S.me?.name : "") || (id && [...S.claims.values()].find(c => c.owner === id)?.ownerName) || "—";
+/* 画像つきの表示に使う利用者情報（読めない相手は氏名だけ） */
+export const userOf = id => (id && id === S.uid && S.me ? { ...S.users.get(id), ...S.me } : S.users.get(id)) || { name: userName(id) };
 export const deptName = id => (id && S.deptMap.get(id)?.name) || "未設定";
 export const today = () => D.ymd(new Date());
 
@@ -438,6 +440,21 @@ export async function saveBackupMeta(meta) { await S.fb.setDoc(ref("meta", "back
 export async function updateUser(id, patch, note) {
   await S.fb.updateDoc(ref("users", id), { ...patch, updatedAt: ts(), updatedBy: S.uid });
   adminAudit("user.update", `${S.users.get(id)?.name || id}：${note || ""}`.slice(0, 1000));
+}
+/* プロフィール画像：中央を正方形に切り抜いて 160px の JPEG にする（位置情報などは残らない） */
+export async function makeAvatar(file) {
+  if (!file || !/^image\//.test(file.type)) throw Object.assign(new Error("type"), { code: "avatar/type" });
+  if (file.size > 20 * 1024 * 1024) throw Object.assign(new Error("size"), { code: "avatar/size" });
+  let bmp;
+  try { bmp = await createImageBitmap(file, { imageOrientation: "from-image" }); }
+  catch (e) { throw Object.assign(new Error("decode"), { code: "avatar/decode" }); }
+  const side = Math.min(bmp.width, bmp.height), N = 160;
+  const cv = document.createElement("canvas"); cv.width = cv.height = N;
+  const g = cv.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, N, N);
+  g.imageSmoothingQuality = "high";
+  g.drawImage(bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side, 0, 0, N, N);
+  for (const q of [0.85, 0.7, 0.55, 0.4]) { const url = cv.toDataURL("image/jpeg", q); if (url.length <= 40000) return url; }
+  throw Object.assign(new Error("size"), { code: "avatar/size" });
 }
 export async function updateMyProfile(patch) { await S.fb.updateDoc(ref("users", S.uid), { ...patch, updatedAt: ts() }); }
 export async function saveDepartment(id, d) {

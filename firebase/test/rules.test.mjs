@@ -301,3 +301,15 @@ test("コメントの件数更新では、承認済みの申請の内容は変�
   b.update(doc(fs, "claims", "cm2"), { commentCount: 2, lastCommentAt: TS(), lastCommentBy: "emp", total: 1 });
   await assertFails(b.commit());
 });
+test("プロフィール画像：本人は小さな JPEG だけ設定でき、管理者はほかの人の画像を削除だけできる", async () => {
+  const img = "data:image/jpeg;base64," + "A".repeat(2000);
+  const me = (u, p) => updateDoc(doc(db(u), "users", u), { ...p, updatedAt: TS() });
+  await assertSucceeds(me("emp", { avatar: img }));
+  await assertFails(me("emp", { avatar: "data:image/png;base64,AAAA" }), "JPEG 以外は不可");
+  await assertFails(me("emp", { avatar: "data:image/jpeg;base64," + "A".repeat(41000) }), "大きすぎる画像は不可");
+  await assertFails(me("emp", { avatar: "javascript:alert(1)" }), "画像以外の文字列は不可");
+  await assertFails(updateDoc(doc(db("emp2"), "users", "emp"), { avatar: null, updatedAt: TS() }), "ほかの従業員は変更できない");
+  await assertFails(updateDoc(doc(db("adm"), "users", "emp"), { avatar: img.replace("AAAA", "BBBB"), updatedAt: TS(), updatedBy: "adm" }), "管理者でも他人の画像の差し替えは不可");
+  await assertSucceeds(updateDoc(doc(db("adm"), "users", "emp"), { avatar: null, updatedAt: TS(), updatedBy: "adm" }));
+  await assertSucceeds(me("emp", { avatar: null }));
+});

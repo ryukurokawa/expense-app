@@ -3,7 +3,7 @@ import { S, userName, deptName, role, updateUser, saveDepartment, saveSettings, 
 import { Zip } from "../zip.js";
 import { linesCsvRows } from "./claims.js";
 import * as D from "../domain.js";
-import { esc, icon, money, fmtDate, fmtDateLong, fmtTs, fmtAgo, toMs, initials, stateBox, loadingBox, toast, dialog, confirmDialog, options, downloadText, th, sortRows, $, $$, refresh } from "./kit.js";
+import { esc, icon, money, fmtDate, fmtDateLong, fmtTs, fmtAgo, toMs, initials, avatar, stateBox, loadingBox, toast, dialog, confirmDialog, options, downloadText, th, sortRows, $, $$, refresh } from "./kit.js";
 import { allClaims, sumTotal } from "./common.js";
 
 /* ========== 従業員管理 ========== */
@@ -28,7 +28,7 @@ export const members = {
         <select id="mst" aria-label="状態">${options(Object.fromEntries(Object.entries(D.ACCOUNT_STATUS).map(([k, v]) => [k, v.label])), ms.status, { empty: "すべての状態" })}</select>
         <select id="mdept" aria-label="事業部">${options(S.departments.map(d => [d.id, d.name]), ms.dept, { empty: "すべての事業部" })}</select></div>
         ${list.length ? `<div class="table-wrap"><table class="tbl"><thead><tr>${th("氏名", "name", ms.sort)}${th("所属事業部", "dept", ms.sort)}<th>役職</th>${th("権限", "role", ms.sort)}<th>承認担当者</th>${th("状態", "status", ms.sort)}<th class="r">今月の申請</th><th></th></tr></thead><tbody>
-          ${list.map(u => `<tr class="click" data-edit="${esc(u.id)}"><td><div class="inline" style="flex-wrap:nowrap"><span class="avatar">${esc(initials(u.name))}</span><div class="cell-main"><b>${esc(u.name)}${u.id === S.uid ? `<span class="muted small">（あなた）</span>` : ""}</b><span>${esc(u.email)}${u.employeeNo ? `・No.${esc(u.employeeNo)}` : ""}</span></div></div></td>
+          ${list.map(u => `<tr class="click" data-edit="${esc(u.id)}"><td><div class="inline" style="flex-wrap:nowrap">${avatar(u)}<div class="cell-main"><b>${esc(u.name)}${u.id === S.uid ? `<span class="muted small">（あなた）</span>` : ""}</b><span>${esc(u.email)}${u.employeeNo ? `・No.${esc(u.employeeNo)}` : ""}</span></div></div></td>
             <td class="small">${u.departmentId ? esc(deptName(u.departmentId)) : `<span class="tag warn">未設定</span>`}</td><td class="small">${esc(u.title || "—")}</td>
             <td><span class="badge plain ${u.role === "owner" || u.role === "admin" ? "t-info" : u.role === "approver" ? "t-accent" : "t-neutral"}">${esc(D.ROLES[u.role]?.label || u.role)}</span></td>
             <td class="small">${u.approverId ? esc(userName(u.approverId)) : `<span class="muted">管理者</span>`}</td>
@@ -61,12 +61,14 @@ async function editMember(id) {
       <div class="row"><div class="field"><label for="mr">権限</label><select id="mr" name="role" ${self || lockedOwner ? "disabled" : ""}>${options(roleOpts, u.role)}</select><span class="hint">${self ? "自分の権限は変更できません" : "一般従業員：自分の申請のみ／承認担当者：担当分の承認／管理者：全体の管理・支払"}</span></div>
       <div class="field"><label for="ma">承認担当者</label><select id="ma" name="approverId" ${lockedOwner ? "disabled" : ""}>${options(approvers.map(x => [x.id, `${x.name}（${D.ROLES[x.role].label}）`]), u.approverId, { empty: "指定しない（管理者が承認）" })}</select><span class="hint">この従業員の申請を最初に承認する人です</span></div></div>
       <div class="row"><div class="field"><label for="mp">精算の受取方法</label><select id="mp" name="payoutMethod" ${lockedOwner ? "disabled" : ""}>${options(D.PAYOUT_METHODS, u.payoutMethod || "bank")}</select></div>
-      <div class="field"><label for="ms">アカウント状態</label><select id="ms" name="status" ${self || lockedOwner ? "disabled" : ""}>${options(Object.fromEntries(Object.entries(D.ACCOUNT_STATUS).map(([k, v]) => [k, v.label])), u.status)}</select><span class="hint">退職者は「無効」にします。申請の記録は残ります</span></div></div>`,
+      <div class="field"><label for="ms">アカウント状態</label><select id="ms" name="status" ${self || lockedOwner ? "disabled" : ""}>${options(Object.fromEntries(Object.entries(D.ACCOUNT_STATUS).map(([k, v]) => [k, v.label])), u.status)}</select><span class="hint">退職者は「無効」にします。申請の記録は残ります</span></div></div>
+      ${u.avatar && !self && !lockedOwner ? `<div class="field"><label for="mav">プロフィール画像</label><div class="inline" style="flex-wrap:nowrap">${avatar(u, "lg")}<select id="mav" name="avatarDel">${options({ keep: "そのまま", del: "削除する（不適切な画像の場合）" }, "keep")}</select></div></div>` : ""}`,
     validate: d => { if (!lockedOwner && !d.name) { toast("氏名を入力してください", "error"); return true; } },
   });
   if (!r || lockedOwner) return;
   const patch = { name: r.name, employeeNo: r.employeeNo || null, departmentId: r.departmentId || null, title: r.title || null, approverId: r.approverId || null, payoutMethod: r.payoutMethod };
   if (!self) { patch.role = r.role; patch.status = r.status; }
+  if (r.avatarDel === "del") patch.avatar = null;
   const changes = Object.entries(patch).filter(([k, v]) => (u[k] ?? null) !== (v ?? null)).map(([k]) => k);
   if (!changes.length) return;
   if (!self && patch.role !== u.role && D.isAdminRole(patch.role) && !await confirmDialog(`${u.name}さんを${D.ROLES[patch.role].label}にしますか？`, "全従業員の申請と会社全体の支出を閲覧し、承認・支払・設定ができるようになります。", { ok: "変更する" })) return;
